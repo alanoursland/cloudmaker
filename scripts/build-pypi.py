@@ -90,6 +90,7 @@ def build_stdlib_artifacts(version: str) -> tuple[Path, Path]:
 
     files_for_wheel: list[tuple[str, bytes]] = [
         (f"{PKG_NAME}.py", py_bytes),
+        (f"{dist_info}/LICENSE", (CLIENT_DIR / "LICENSE").read_bytes()),
         (f"{dist_info}/METADATA", metadata_bytes),
         (f"{dist_info}/WHEEL", wheel_meta),
         (f"{dist_info}/entry_points.txt", entry_points),
@@ -115,6 +116,7 @@ def build_stdlib_artifacts(version: str) -> tuple[Path, Path]:
     sdist_path = DIST_DIR / f"{sdist_root}.tar.gz"
     sdist_files: list[tuple[str, bytes]] = [
         (f"{sdist_root}/PKG-INFO", metadata_bytes),
+        (f"{sdist_root}/LICENSE", (CLIENT_DIR / "LICENSE").read_bytes()),
         (f"{sdist_root}/pyproject.toml", (CLIENT_DIR / "pyproject.toml").read_bytes()),
         (f"{sdist_root}/setup.cfg", (CLIENT_DIR / "setup.cfg").read_bytes()),
         (f"{sdist_root}/setup.py", (CLIENT_DIR / "setup.py").read_bytes()),

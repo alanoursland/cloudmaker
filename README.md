@@ -1,4 +1,4 @@
-# Cloudmaker
+# <img src="./assets/cloudmaker.png" width="36" height="36" align="top" alt="Cloudmaker icon" /> Cloudmaker
 
 **Cloudmaker** is a local, single-binary Rust desktop app and Mutual-TLS 1.3 file/log server that acts as a secure, Dropbox-simple alternative to Google Drive for ephemeral cloud compute (Google Colab A100/L4 notebooks, Spot/Preemptible GCP VMs, and remote batch runners).
 
@@ -48,12 +48,27 @@ Home PC (Cloudmaker Desktop App)                     Cloud GPU Runtime (Colab / 
 
 ---
 
-## Quickstart (For Humans)
+## Installation
+
+1. **Home Machine (Cloudmaker Desktop App)**:
+   - **Windows**: Download and run **`Cloudmaker-Setup-<version>-x64.exe`** from **GitHub Releases** (per-user install, no admin required, adds Start Menu/Desktop shortcuts and Windows Settings uninstaller).
+   - **macOS / Linux**: Download the `.dmg` (macOS) or `.deb` / `.tar.gz` (Linux) from **GitHub Releases**, or build from source with `cargo run --release`.
+2. **Cloud Machine (Google Colab / GCP VM)**:
+   - Install the zero-dependency Python client from PyPI:
+     ```bash
+     pip install cloumalib
+     ```
+   - *(Or drag the bundled `cloumalib.py` directly out of the Cloudmaker UI for offline/air-gapped VMs.)*
+
+---
+
+## Quickstart
 
 ### 1. Start Cloudmaker
-1. Launch **Cloudmaker** (`cloudmaker.exe` on Windows).
-2. Confirm your **External IP** and **Port** (default `9443`). Enable **UPnP Auto-Forward** if your router supports UPnP, or forward the TCP port on your router.
-3. Toggle **Start Server**.
+1. Launch **Cloudmaker**.
+2. Set your **External IP / Host** and **Port** (default `9443`):
+   - Check **UPnP Auto-Forward** to have Cloudmaker automatically forward the port on your router and detect your public WAN IP, **or** enter your public WAN IP manually and forward TCP port `9443` on your router.
+3. Click **Start Server** (and allow incoming connections if prompted by your OS firewall).
 
 ### 2. Stage Inputs (`IN`)
 - Drag packages, `.whl` files, configs, or datasets from Explorer/Finder directly into the **`IN`** pane (or drop them into `~/CloudmakerVault/in/`).
@@ -67,6 +82,14 @@ Home PC (Cloudmaker Desktop App)                     Cloud GPU Runtime (Colab / 
 - Watch notebook logs stream live in the Cloudmaker console.
 - As checkpoints and outputs arrive in the **`OUT`** pane, drag them directly out of Cloudmaker into Windows Explorer or click **Open Folder**.
 - When your cloud session ends, click **Stop Server** or **Rotate Key**.
+
+---
+
+## Networking & Firewall Notes
+
+- **Use your Public WAN IP for remote cloud VMs**: If **UPnP Auto-Forward** is disabled, Cloudmaker pre-fills your local LAN IP (e.g. `192.168.x.x`). Before exporting `cloudmaker.key` for Google Colab or GCP, either enable **UPnP Auto-Forward** or replace the host field with your router's public WAN IP and forward the TCP port (`9443`) to your PC. *(Re-export `cloudmaker.key` whenever you change the host IP or port.)*
+- **OS Firewall**: Allow `cloudmaker` through Windows Defender Firewall (or macOS/Linux firewall) on your configured TCP port.
+- **ISP CGNAT / No Public IPv4**: If your ISP places your router behind CGNAT, join both machines to a mesh VPN (e.g., Tailscale) or a TCP tunnel, enter that reachable IP/hostname in **External IP / Host**, and export `cloudmaker.key`.
 
 ---
 
@@ -258,3 +281,9 @@ bash ./scripts/package-linux.sh   # Linux:   dist/cloudmaker_0.1.0_amd64.deb + .
 python ./scripts/build-pypi.py    # PyPI:    dist/cloumalib-0.1.0-py3-none-any.whl + .tar.gz
 ```
 *(To publish `cloumalib` to PyPI: `python -m twine upload dist/cloumalib-0.1.0*`. See `.github/workflows/release.yml` for automated multi-OS + PyPI builds via GitHub Actions.)*
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE).

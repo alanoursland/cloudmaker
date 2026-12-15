@@ -54,3 +54,9 @@ cloumalib push /content/model.safetensors checkpoints/model.safetensors
 cloumalib watch /content/checkpoints --prefix checkpoints
 python -u train.py 2>&1 | cloumalib tee train
 ```
+
+---
+
+## License
+
+MIT License.

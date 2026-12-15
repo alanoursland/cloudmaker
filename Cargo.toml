@@ -3,6 +3,7 @@ name = "cloudmaker"
 version = "0.1.0"
 edition = "2024"
 description = "Secure Mutual-TLS 1.3 file & log server and Dropbox-style UI for ephemeral cloud compute"
+license = "MIT"
 readme = "README.md"
 
 [dependencies]
