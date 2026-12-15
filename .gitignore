@@ -1,0 +1,41 @@
+# Rust & installer build outputs
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Cloudmaker secrets, certificates, vaults & runtime state (never commit keys!)
+*.key
+*.pem
+.identity.json
+.bundle/
+.staging/
+/vault/
+/CloudmakerVault/
+cloudmaker_config.json
+portable.txt
+*.part
+*.tmp
+
+# Python / cloumalib packaging & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+/client/build/
+/client/dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
+*.swp
+*~
