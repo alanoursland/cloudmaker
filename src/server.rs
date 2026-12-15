@@ -22,7 +22,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
 use crate::crypto::StoredIdentity;
-use crate::vault::{FileEntry, UploadReceipt, Vault};
+use crate::vault::{FileEntry, MAX_LOG_CHUNK_BYTES, UploadReceipt, Vault};
 
 /// Minimum delay enforced between accepting new incoming TCP connections to prevent connection spam.
 pub const MIN_ACCEPT_DELAY: Duration = Duration::from_millis(250);
@@ -373,9 +373,11 @@ fn build_router(state: AppState, peer_addr: SocketAddr) -> Router {
                       body: axum::body::Bytes| async move {
                     handle_append_log(st, peer_addr, stream, headers, body).await
                 },
-            ),
+            )
+            // Bound buffered log POST payloads in RAM to 4 MiB per chunk
+            .layer(DefaultBodyLimit::max(MAX_LOG_CHUNK_BYTES)),
         )
-        // Disable default 2 MiB body cap so multi-GB model weights stream directly to disk
+        // Disable default 2 MiB body cap on streamed `/out` uploads (bounded instead by vault disk quota)
         .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
@@ -525,7 +527,12 @@ async fn handle_upload_out(
                 transfer_id,
                 receipt: Err(msg.clone()),
             });
-            json_error(StatusCode::BAD_REQUEST, &msg)
+            let code = if msg.contains("quota exceeded") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            json_error(code, &msg)
         }
     }
 }

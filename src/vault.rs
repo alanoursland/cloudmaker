@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -37,12 +38,19 @@ pub struct UploadReceipt {
     pub mtime_ms: i64,
 }
 
+/// Default `out/` vault storage quota (50 GiB; `0` = unlimited).
+pub const DEFAULT_MAX_OUT_BYTES: u64 = 50 * 1024 * 1024 * 1024;
+/// Maximum size of a single log chunk append (4 MiB).
+pub const MAX_LOG_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
 /// Thread-safe vault managing `in/` (cloud read-only) and `out/` (cloud write-only, versioned, no-delete).
 pub struct Vault {
     root: PathBuf,
     in_dir: PathBuf,
     out_dir: PathBuf,
     staging_dir: PathBuf,
+    /// Maximum total bytes permitted inside `out/` (`0` disables quota limit).
+    max_out_bytes: AtomicU64,
     /// Serializes version allocation + atomic rename so concurrent uploads never collide or overwrite.
     commit_lock: Mutex<()>,
     /// Maps `(session_id, sanitized_stream_name)` -> allocated relative path under `out/` (e.g. `logs/train.v2.log`)
@@ -99,9 +107,28 @@ impl Vault {
             in_dir,
             out_dir,
             staging_dir,
+            max_out_bytes: AtomicU64::new(DEFAULT_MAX_OUT_BYTES),
             commit_lock: Mutex::new(()),
             log_sessions: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn set_max_out_bytes(&self, bytes: u64) {
+        self.max_out_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn max_out_bytes(&self) -> u64 {
+        self.max_out_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Computes total bytes currently stored inside `out/` and `.staging/`.
+    pub fn current_out_usage_bytes(&self) -> Result<u64> {
+        let out_used: u64 = self.list_out()?.iter().map(|e| e.size).sum();
+        let staging_used: u64 = list_dir_recursive(&self.staging_dir)?
+            .iter()
+            .map(|e| e.size)
+            .sum();
+        Ok(out_used.saturating_add(staging_used))
     }
 
     pub fn root(&self) -> &Path {
@@ -187,6 +214,17 @@ impl Vault {
         R: AsyncRead + Unpin,
     {
         let clean_rel = sanitize_rel_path(rel_path)?;
+        let quota = self.max_out_bytes();
+        let baseline_used = if quota > 0 {
+            let used = self.current_out_usage_bytes().unwrap_or(0);
+            if used >= quota {
+                bail!("vault out/ disk quota exceeded ({used} / {quota} bytes)");
+            }
+            used
+        } else {
+            0
+        };
+
         let temp_path = self
             .staging_dir
             .join(format!("{}.part", Uuid::new_v4()));
@@ -207,11 +245,17 @@ impl Vault {
                 if n == 0 {
                     break;
                 }
+                total += n as u64;
+                if quota > 0 && baseline_used.saturating_add(total) > quota {
+                    bail!(
+                        "vault out/ disk quota exceeded during upload (limit: {} bytes)",
+                        quota
+                    );
+                }
                 hasher.update(&buf[..n]);
                 tokio::io::AsyncWriteExt::write_all(&mut file, &buf[..n])
                     .await
                     .context("failed writing to staging .part file")?;
-                total += n as u64;
                 on_progress(total);
             }
             tokio::io::AsyncWriteExt::flush(&mut file).await?;
@@ -241,17 +285,28 @@ impl Vault {
 
         let applied_mtime_ms = apply_mtime(&temp_path, source_mtime_ms)?;
 
-        // Critical section: pick non-colliding versioned filename and rename atomically
+        // Critical section: verify canonical containment inside `out/`, pick versioned name, and commit atomically
         let (stored_rel, version) = {
             let _guard = self
                 .commit_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (dest_full, stored_rel, version) =
-                allocate_versioned_dest(&self.out_dir, &clean_rel)?;
-            if let Some(parent) = dest_full.parent() {
-                fs::create_dir_all(parent)?;
+            if quota > 0 {
+                // Re-verify against concurrent commits right before final commit
+                let current_out: u64 = self.list_out().unwrap_or_default().iter().map(|e| e.size).sum();
+                if current_out.saturating_add(size) > quota {
+                    let _ = fs::remove_file(&temp_path);
+                    bail!("vault out/ disk quota exceeded (limit: {} bytes)", quota);
+                }
             }
+            let (dest_full, stored_rel, version) =
+                match prepare_safe_versioned_dest(&self.out_dir, &clean_rel) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = fs::remove_file(&temp_path);
+                        return Err(err);
+                    }
+                };
             if let Err(err) = fs::rename(&temp_path, &dest_full) {
                 let _ = fs::remove_file(&temp_path);
                 return Err(err).context("failed atomic commit into out/");
@@ -276,6 +331,20 @@ impl Vault {
         session_id: &str,
         chunk: &[u8],
     ) -> Result<String> {
+        if chunk.len() > MAX_LOG_CHUNK_BYTES {
+            bail!(
+                "log chunk exceeds maximum allowed size ({} bytes)",
+                MAX_LOG_CHUNK_BYTES
+            );
+        }
+        let quota = self.max_out_bytes();
+        if quota > 0 {
+            let used = self.current_out_usage_bytes().unwrap_or(0);
+            if used.saturating_add(chunk.len() as u64) > quota {
+                bail!("vault out/ disk quota exceeded (limit: {} bytes)", quota);
+            }
+        }
+
         let clean_stream = sanitize_stream_name(stream_name)?;
         let session_key = if session_id.trim().is_empty() {
             "default".to_string()
@@ -298,10 +367,7 @@ impl Vault {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let desired_rel = PathBuf::from("logs").join(format!("{clean_stream}.log"));
                 let (dest_full, stored_rel, _ver) =
-                    allocate_versioned_dest(&self.out_dir, &desired_rel)?;
-                if let Some(parent) = dest_full.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                    prepare_safe_versioned_dest(&self.out_dir, &desired_rel)?;
                 // Touch file immediately inside commit_lock to reserve this version slot
                 let _ = OpenOptions::new()
                     .create_new(true)
@@ -312,7 +378,8 @@ impl Vault {
             }
         };
 
-        let full_path = self.out_dir.join(stored_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let rel_path = sanitize_rel_path(&stored_rel)?;
+        let full_path = ensure_safe_path_under_out(&self.out_dir, &rel_path)?;
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
@@ -426,6 +493,55 @@ pub fn split_stem_and_ext(file_name: &str) -> (&str, &str) {
         }
     }
     (file_name, "")
+}
+
+/// Ensures all parent directories under `out_dir` exist without traversing symlinks/junctions,
+/// verifies canonical containment inside `out_dir`, and allocates the next versioned path.
+fn prepare_safe_versioned_dest(out_dir: &Path, clean_rel: &Path) -> Result<(PathBuf, String, u32)> {
+    let _ = ensure_safe_path_under_out(out_dir, clean_rel)?;
+    let (dest_full, stored_rel, version) = allocate_versioned_dest(out_dir, clean_rel)?;
+    if dest_full.exists() {
+        bail!("allocated destination unexpectedly exists");
+    }
+    Ok((dest_full, stored_rel, version))
+}
+
+/// Walks and creates parent subdirectories one segment at a time, rejecting symlinks/reparse points
+/// and verifying `fs::canonicalize(parent).starts_with(fs::canonicalize(out_dir))`.
+fn ensure_safe_path_under_out(out_dir: &Path, clean_rel: &Path) -> Result<PathBuf> {
+    let canonical_out =
+        fs::canonicalize(out_dir).context("failed to canonicalize vault out/ directory")?;
+
+    let mut cur = canonical_out.clone();
+    if let Some(parent_rel) = clean_rel.parent() {
+        for comp in parent_rel.components() {
+            cur.push(comp.as_os_str());
+            if cur.exists() {
+                let sym_meta = fs::symlink_metadata(&cur)?;
+                if sym_meta.file_type().is_symlink() {
+                    bail!("access denied: symlink/junction inside out/ is not permitted");
+                }
+            } else {
+                fs::create_dir(&cur)?;
+            }
+            let canon_cur = fs::canonicalize(&cur)?;
+            if !canon_cur.starts_with(&canonical_out) {
+                bail!("access denied: target directory escapes vault out/ directory");
+            }
+        }
+    }
+
+    let file_name = clean_rel
+        .file_name()
+        .context("target path missing filename")?;
+    let target = cur.join(file_name);
+    if target.exists() {
+        let sym_meta = fs::symlink_metadata(&target)?;
+        if sym_meta.file_type().is_symlink() {
+            bail!("access denied: target file in out/ is a symlink");
+        }
+    }
+    Ok(target)
 }
 
 /// Allocates the next non-existing path (`foo.ext`, `foo.v2.ext`, `foo.v3.ext`, ...).
@@ -643,5 +759,45 @@ mod tests {
         assert_eq!(fs::read(&v1_disk).unwrap(), b"epoch-1");
         let disk_mtime = system_time_to_ms(fs::metadata(&v1_disk).unwrap().modified().unwrap());
         assert_eq!(disk_mtime, target_mtime);
+    }
+
+    #[tokio::test]
+    async fn enforces_out_disk_quota_and_blocks_startup_escape_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = Vault::open(tmp.path()).unwrap();
+        vault.set_max_out_bytes(32);
+
+        // Windows Startup-folder traversal & drive-letter escape paths must fail immediately
+        assert!(
+            vault
+                .store_out_stream(
+                    r"..\..\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.bat",
+                    &b"@echo pwned"[..],
+                    None,
+                    None,
+                    |_| {},
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            vault
+                .store_out_stream(r"C:\Users\Public\x.bat", &b"@echo pwned"[..], None, None, |_| {})
+                .await
+                .is_err()
+        );
+
+        // 20-byte upload fits within 32-byte quota
+        vault
+            .store_out_stream("ok.bin", &[0u8; 20][..], None, None, |_| {})
+            .await
+            .unwrap();
+
+        // Next 20-byte upload exceeds 32-byte quota -> aborted mid-stream & staging cleaned up
+        let over = vault
+            .store_out_stream("too_big.bin", &[1u8; 20][..], None, None, |_| {})
+            .await;
+        assert!(over.is_err());
+        assert!(!vault.out_dir().join("too_big.bin").exists());
     }
 }

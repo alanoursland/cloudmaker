@@ -46,6 +46,12 @@ pub struct AppConfig {
     pub port: u16,
     pub enable_upnp: bool,
     pub vault_dir: PathBuf,
+    #[serde(default = "default_max_out_gb")]
+    pub max_out_gb: u64,
+}
+
+fn default_max_out_gb() -> u64 {
+    50
 }
 
 impl Default for AppConfig {
@@ -65,6 +71,7 @@ impl Default for AppConfig {
             port: 9443,
             enable_upnp: false,
             vault_dir,
+            max_out_gb: default_max_out_gb(),
         }
     }
 }
@@ -178,6 +185,7 @@ impl CloudmakerApp {
 
         let config = AppConfig::load();
         let vault = Arc::new(Vault::open(&config.vault_dir)?);
+        vault.set_max_out_bytes(config.max_out_gb.saturating_mul(1024 * 1024 * 1024));
         let identity_path = config.vault_dir.join(".identity.json");
         let identity = StoredIdentity::load_or_generate(&identity_path, &config.external_host)?;
 
@@ -451,6 +459,9 @@ impl CloudmakerApp {
         }
         match Vault::open(&new_dir) {
             Ok(new_vault) => {
+                new_vault.set_max_out_bytes(
+                    self.config.max_out_gb.saturating_mul(1024 * 1024 * 1024),
+                );
                 self.config.vault_dir = new_dir.clone();
                 self.config.save();
                 self.vault = Arc::new(new_vault);
@@ -975,6 +986,26 @@ impl eframe::App for CloudmakerApp {
                                         "UPnP Auto-Forward",
                                     ),
                                 );
+
+                                ui.separator();
+                                ui.label(RichText::new("Out Quota (GB):").color(TEXT_MUTED));
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.config.max_out_gb)
+                                            .range(0..=10_000),
+                                    )
+                                    .on_hover_text(
+                                        "Maximum disk space allowed in out/ (0 = unlimited)",
+                                    )
+                                    .changed()
+                                {
+                                    self.vault.set_max_out_bytes(
+                                        self.config
+                                            .max_out_gb
+                                            .saturating_mul(1024 * 1024 * 1024),
+                                    );
+                                    self.config.save();
+                                }
 
                                 ui.separator();
                                 ui.label(

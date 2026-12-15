@@ -39,7 +39,9 @@ Home PC (Cloudmaker Desktop App)                     Cloud GPU Runtime (Colab / 
 
 - **Handshake-Level Mutual Auth (mTLS 1.3)**: Cloudmaker generates a pinned Server Certificate and an ephemeral Client Certificate (`cloudmaker.key`). Connections without the active client certificate are rejected inside the TLS 1.3 handshake before any HTTP route or filename is parsed. Conversely, `cloumalib` pins Cloudmaker's exact Server Certificate to prevent MITM attacks.
 - **One-Click Revocation**: Clicking **Rotate Key** in the UI generates a new keypair and immediately locks out any previous `cloudmaker.key` files left on old cloud VMs.
-- **Strict Sandbox & Path Hardening**: Relative path traversal (`..`), symlink escapes, Windows reserved names (`CON`, `NUL`, etc.), and NTFS alternate data streams (`:`) are rejected.
+- **Strict Sandbox & Path Hardening**: Relative path traversal (`..`), absolute/drive paths (`C:\...`), symlink/junction escapes (canonicalized containment check on both `in/` and `out/`), Windows reserved names (`CON`, `NUL`, etc.), and NTFS alternate data streams (`:`) are rejected.
+- **Disk Quota & Payload Caps**: `out/` enforces a configurable storage quota (default `50 GB` in **Settings**, enforced live while streaming) and caps individual log POST chunks at `4 MiB` so a runaway loop or stolen key cannot fill your drive.
+- **Safe Checkpoint Formats**: Prefer `.safetensors` (or `torch.load(..., weights_only=True)`) rather than raw pickle-based `.pt` checkpoints when loading model weights back onto your local machine.
 - **Atomic, Non-Destructive Versioning**: Uploads stream to an isolated `.part` staging file first, verify SHA-256 integrity, apply the source file's modification timestamp, and atomically commit to `out/`. Identical filenames never overwrite existing files:
   - 1st upload: `model.safetensors`
   - 2nd upload: `model.v2.safetensors`
