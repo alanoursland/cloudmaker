@@ -41,7 +41,20 @@ try {
         }
     }
 
-    $cargoArgs = @("build", "--release", "--bin", "cloudmaker")
+    # Check if target\release\cloudmaker.exe is currently open/locked by Windows
+    $targetDir = Join-Path $RepoRoot "target"
+    $defaultAppExe = Join-Path $targetDir "release\cloudmaker.exe"
+    if (Test-Path $defaultAppExe) {
+        try {
+            $fs = [System.IO.File]::Open($defaultAppExe, 'Open', 'ReadWrite', 'None')
+            $fs.Close()
+        } catch {
+            Write-Host "==> Note: target\release\cloudmaker.exe is currently running; building installer in target\installer_build..." -ForegroundColor Yellow
+            $targetDir = Join-Path $RepoRoot "target\installer_build"
+        }
+    }
+
+    $cargoArgs = @("build", "--release", "--bin", "cloudmaker", "--target-dir", $targetDir)
     if ($Offline) { $cargoArgs += "--offline" }
 
     Write-Host "==> Building release binary: cloudmaker.exe..." -ForegroundColor Cyan
@@ -49,8 +62,8 @@ try {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build --bin cloudmaker failed" }
 
-    $appExe = Join-Path $RepoRoot "target\release\cloudmaker.exe"
-    $payloadDir = Join-Path $RepoRoot "target\payload"
+    $appExe = Join-Path $targetDir "release\cloudmaker.exe"
+    $payloadDir = Join-Path $targetDir "payload"
     New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
     $payloadGz = Join-Path $payloadDir "cloudmaker.exe.gz"
 
@@ -65,7 +78,7 @@ try {
 
     Write-Host "==> Building Windows Setup installer: cloudmaker_setup.exe..." -ForegroundColor Cyan
     $env:CLOUDMAKER_PAYLOAD_GZ = $payloadGz
-    $setupArgs = @("build", "--release", "--bin", "cloudmaker_setup")
+    $setupArgs = @("build", "--release", "--bin", "cloudmaker_setup", "--target-dir", $targetDir)
     if ($Offline) { $setupArgs += "--offline" }
     & cargo @setupArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build --bin cloudmaker_setup failed" }
@@ -81,7 +94,7 @@ try {
     $distDir = Join-Path $RepoRoot "dist"
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
     $installerOut = Join-Path $distDir "Cloudmaker-Setup-$version-x64.exe"
-    Copy-Item (Join-Path $RepoRoot "target\release\cloudmaker_setup.exe") $installerOut -Force
+    Copy-Item (Join-Path $targetDir "release\cloudmaker_setup.exe") $installerOut -Force
 
     $sizeMb = [math]::Round((Get-Item $installerOut).Length / 1MB, 2)
     Write-Host "==> Built Windows installer: $installerOut ($sizeMb MB)" -ForegroundColor Green

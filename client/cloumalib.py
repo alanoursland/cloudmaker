@@ -92,6 +92,7 @@ class CloudmakerClient:
         self.client_host: str = socket.gethostname()
         self.client_gpu: str = _detect_gpu()
         self._ssl_ctx: ssl.SSLContext = self._build_ssl_context(key_data)
+        self._tls_local = threading.local()
 
     @staticmethod
     def _build_ssl_context(key_data: dict[str, Any]) -> ssl.SSLContext:
@@ -127,6 +128,22 @@ class CloudmakerClient:
             timeout=self.timeout,
         )
 
+    def _get_conn(self) -> http.client.HTTPSConnection:
+        conn: http.client.HTTPSConnection | None = getattr(self._tls_local, "conn", None)
+        if conn is None:
+            conn = self._open_conn()
+            self._tls_local.conn = conn
+        return conn
+
+    def _reset_conn(self) -> None:
+        conn: http.client.HTTPSConnection | None = getattr(self._tls_local, "conn", None)
+        self._tls_local.conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def _request_json(
         self,
         method: str,
@@ -134,22 +151,27 @@ class CloudmakerClient:
         body: bytes | None = None,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        req_headers = {"Accept": "application/json"}
+        req_headers = {"Accept": "application/json", "Connection": "keep-alive"}
         if headers:
             req_headers.update(headers)
         if body is not None:
             req_headers["Content-Length"] = str(len(body))
 
-        conn = self._open_conn()
-        try:
-            conn.request(method, url_path, body=body, headers=req_headers)
-            resp = conn.getresponse()
-            raw = resp.read()
-            if resp.status >= 400:
-                self._raise_http_error(resp.status, raw)
-            return json.loads(raw.decode("utf-8")) if raw else {}
-        finally:
-            conn.close()
+        for attempt in range(2):
+            conn = self._get_conn()
+            try:
+                conn.request(method, url_path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    self._raise_http_error(resp.status, raw)
+                return json.loads(raw.decode("utf-8")) if raw else {}
+            except (OSError, http.client.HTTPException):
+                self._reset_conn()
+                if attempt == 0:
+                    continue
+                raise
+        raise CloudmakerError("Request failed after keep-alive reconnect")
 
     @staticmethod
     def _raise_http_error(status: int, raw: bytes) -> None:
@@ -191,39 +213,48 @@ class CloudmakerClient:
         dest.parent.mkdir(parents=True, exist_ok=True)
 
         tmp_dest = dest.with_name(f".{dest.name}.{uuid.uuid4().hex[:8]}.part")
-        conn = self._open_conn()
-        try:
-            conn.request("GET", f"/api/v1/in/{encoded}")
-            resp = conn.getresponse()
-            if resp.status >= 400:
-                raw_err = resp.read()
-                self._raise_http_error(resp.status, raw_err)
-
-            mtime_hdr = resp.getheader("X-Source-Mtime")
-            with tmp_dest.open("wb") as out_f:
-                while True:
-                    chunk = resp.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    out_f.write(chunk)
-
-            if mtime_hdr:
-                try:
-                    mtime_sec = int(mtime_hdr) / 1000.0
-                    os.utime(tmp_dest, (mtime_sec, mtime_sec))
-                except (ValueError, OSError):
-                    pass
-
-            os.replace(tmp_dest, dest)
-            return dest
-        except BaseException:
+        for attempt in range(2):
+            conn = self._get_conn()
             try:
-                tmp_dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        finally:
-            conn.close()
+                conn.request("GET", f"/api/v1/in/{encoded}", headers={"Connection": "keep-alive"})
+                resp = conn.getresponse()
+                if resp.status >= 400:
+                    raw_err = resp.read()
+                    self._raise_http_error(resp.status, raw_err)
+
+                mtime_hdr = resp.getheader("X-Source-Mtime")
+                with tmp_dest.open("wb") as out_f:
+                    while True:
+                        chunk = resp.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+
+                if mtime_hdr:
+                    try:
+                        mtime_sec = int(mtime_hdr) / 1000.0
+                        os.utime(tmp_dest, (mtime_sec, mtime_sec))
+                    except (ValueError, OSError):
+                        pass
+
+                os.replace(tmp_dest, dest)
+                return dest
+            except (OSError, http.client.HTTPException):
+                self._reset_conn()
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if attempt == 0:
+                    continue
+                raise
+            except BaseException:
+                try:
+                    tmp_dest.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+        raise CloudmakerError("Pull failed after keep-alive reconnect")
 
     def pull_all(self, local_dir: str | Path = "./in") -> list[Path]:
         """Downloads all files from `in/` into `local_dir`, preserving relative paths and timestamps."""
@@ -264,9 +295,10 @@ class CloudmakerClient:
 
         last_err: Exception | None = None
         for attempt in range(retries + 1):
-            conn = self._open_conn()
+            conn = self._get_conn()
             try:
                 conn.putrequest("POST", f"/api/v1/out/{encoded}")
+                conn.putheader("Connection", "keep-alive")
                 conn.putheader("Content-Type", "application/octet-stream")
                 conn.putheader("Content-Length", str(size))
                 conn.putheader("X-Source-Mtime", str(mtime_ms))
@@ -287,13 +319,12 @@ class CloudmakerClient:
                     self._raise_http_error(resp.status, raw)
                 return json.loads(raw.decode("utf-8"))
             except (OSError, http.client.HTTPException) as exc:
+                self._reset_conn()
                 last_err = exc
                 if attempt < retries:
                     time.sleep(0.5 * (attempt + 1))
                     continue
                 raise
-            finally:
-                conn.close()
 
         raise CloudmakerError(f"Upload failed: {last_err}")
 

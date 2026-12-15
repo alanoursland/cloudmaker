@@ -1,5 +1,7 @@
-use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -14,13 +16,70 @@ use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
 use crate::crypto::StoredIdentity;
 use crate::vault::{FileEntry, UploadReceipt, Vault};
+
+/// Minimum delay enforced between accepting new incoming TCP connections to prevent connection spam.
+pub const MIN_ACCEPT_DELAY: Duration = Duration::from_millis(250);
+/// Maximum simultaneous in-flight TLS handshakes; excess flood sockets are dropped immediately.
+const MAX_CONCURRENT_HANDSHAKES: usize = 4;
+/// Maximum time allowed for a client to complete the TLS 1.3 handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Base per-IP backoff applied after a failed TLS handshake (doubles on repeated failures up to 10s).
+const BASE_FAILURE_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct IpThrottleState {
+    entries: HashMap<IpAddr, IpRecord>,
+}
+
+struct IpRecord {
+    failures: u32,
+    next_allowed: Instant,
+    last_seen: Instant,
+}
+
+impl IpThrottleState {
+    fn required_delay(&mut self, ip: IpAddr) -> Duration {
+        let now = Instant::now();
+        if self.entries.len() > 256 {
+            self.entries
+                .retain(|_, rec| now.duration_since(rec.last_seen) < Duration::from_secs(600));
+        }
+        if let Some(rec) = self.entries.get_mut(&ip) {
+            rec.last_seen = now;
+            if rec.next_allowed > now {
+                return rec.next_allowed - now;
+            }
+        }
+        Duration::ZERO
+    }
+
+    fn record_failure(&mut self, ip: IpAddr) -> Duration {
+        let now = Instant::now();
+        let rec = self.entries.entry(ip).or_insert(IpRecord {
+            failures: 0,
+            next_allowed: now,
+            last_seen: now,
+        });
+        rec.failures = rec.failures.saturating_add(1);
+        rec.last_seen = now;
+        let shift = rec.failures.saturating_sub(1).min(5);
+        let backoff = (BASE_FAILURE_BACKOFF * (1u32 << shift)).min(MAX_FAILURE_BACKOFF);
+        rec.next_allowed = now + backoff;
+        backoff
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ServerEvent {
@@ -149,8 +208,28 @@ pub async fn start_mtls_server(
     };
 
     let acceptor_loop = acceptor.clone();
+    let handshake_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let ip_throttle = Arc::new(Mutex::new(IpThrottleState::default()));
+
     tokio::spawn(async move {
+        let mut last_accept_at: Option<Instant> = None;
+
         loop {
+            // Enforce global minimum spacing between connection attempts so the listener cannot be spammed
+            if let Some(prev) = last_accept_at {
+                let elapsed = prev.elapsed();
+                if elapsed < MIN_ACCEPT_DELAY {
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(MIN_ACCEPT_DELAY - elapsed) => {}
+                    }
+                }
+            }
+
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
@@ -158,6 +237,7 @@ pub async fn start_mtls_server(
                     }
                 }
                 accept_res = listener.accept() => {
+                    last_accept_at = Some(Instant::now());
                     let (tcp_stream, peer_addr) = match accept_res {
                         Ok(pair) => pair,
                         Err(err) => {
@@ -165,6 +245,13 @@ pub async fn start_mtls_server(
                             continue;
                         }
                     };
+
+                    // Drop excess simultaneous handshake floods immediately without spawning tasks
+                    let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
+                        drop(tcp_stream);
+                        continue;
+                    };
+
                     let _ = tcp_stream.set_nodelay(true);
 
                     let tls_acceptor = acceptor_loop
@@ -172,13 +259,53 @@ pub async fn start_mtls_server(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone();
                     let conn_state = app_state.clone();
+                    let throttle = ip_throttle.clone();
 
                     tokio::spawn(async move {
-                        let tls_stream = match tls_acceptor.accept(tcp_stream).await {
-                            Ok(s) => s,
-                            Err(err) => {
+                        let peer_ip = peer_addr.ip();
+                        let penalty_wait = {
+                            throttle
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .required_delay(peer_ip)
+                        };
+                        if !penalty_wait.is_zero() {
+                            tokio::time::sleep(penalty_wait).await;
+                        }
+
+                        let handshake_res =
+                            tokio::time::timeout(HANDSHAKE_TIMEOUT, tls_acceptor.accept(tcp_stream))
+                                .await;
+                        // Release handshake concurrency slot once TLS handshake completes or fails
+                        drop(permit);
+
+                        let tls_stream = match handshake_res {
+                            Ok(Ok(s)) => {
+                                throttle
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .record_success(peer_ip);
+                                s
+                            }
+                            Ok(Err(err)) => {
+                                let next_backoff = throttle
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .record_failure(peer_ip);
                                 conn_state.emit(ServerEvent::Audit(format!(
-                                    "Rejected unauthenticated/invalid TLS handshake from {peer_addr}: {err}"
+                                    "Rejected TLS handshake from {peer_addr} (cooldown {:.1}s): {err}",
+                                    next_backoff.as_secs_f32()
+                                )));
+                                return;
+                            }
+                            Err(_) => {
+                                let next_backoff = throttle
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .record_failure(peer_ip);
+                                conn_state.emit(ServerEvent::Audit(format!(
+                                    "TLS handshake timed out from {peer_addr} (cooldown {:.1}s)",
+                                    next_backoff.as_secs_f32()
                                 )));
                                 return;
                             }

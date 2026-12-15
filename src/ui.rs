@@ -866,6 +866,20 @@ impl eframe::App for CloudmakerApp {
                     }
 
                     if ui
+                        .add(pill_button("Install API Client", BG_PILL, TEXT_PRIMARY))
+                        .on_hover_text(
+                            "Copies 'pip install cloumalib' to the clipboard. Paste and run it on your remote cloud machine (or in a Colab cell) to install the Python API client.",
+                        )
+                        .clicked()
+                    {
+                        ctx.copy_text("pip install cloumalib".to_string());
+                        self.set_banner(
+                            "Copied 'pip install cloumalib' to clipboard — run it on your remote machine.",
+                            false,
+                        );
+                    }
+
+                    if ui
                         .add(pill_button("Copy Colab Code", BG_PILL, TEXT_PRIMARY))
                         .on_hover_text("Copy ready-to-run Python setup cell to clipboard")
                         .clicked()

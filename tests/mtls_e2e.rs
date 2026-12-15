@@ -448,3 +448,48 @@ with cm.tee_stdout("colab_job"), cm.watch_dir(out_watch, remote_prefix="watched"
 
     server.stop();
 }
+
+#[tokio::test]
+async fn throttles_rapid_unauthenticated_connection_spam() {
+    cloudmaker::crypto::install_default_crypto_provider();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(tmp.path().join("vault")).unwrap());
+    let identity = StoredIdentity::generate("127.0.0.1").unwrap();
+    let (events_tx, _events_rx) = mpsc::unbounded_channel();
+
+    let server = start_mtls_server(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        &identity,
+        vault,
+        events_tx,
+        None,
+    )
+    .await
+    .unwrap();
+    let base_url = format!("https://127.0.0.1:{}", server.local_addr.port());
+
+    let spam_client = Client::builder()
+        .no_proxy()
+        .use_rustls_tls()
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(
+            Certificate::from_pem(identity.server_ca_cert_pem.as_bytes()).unwrap(),
+        )
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+
+    // 3 sequential failed handshakes must incur global pacing + per-IP progressive backoff (>= 1.2s)
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        let _ = spam_client.get(format!("{base_url}/api/v1/health")).send().await;
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1200),
+        "expected connection spam to be delayed by >=1.2s, took {elapsed:?}"
+    );
+
+    server.stop();
+}
