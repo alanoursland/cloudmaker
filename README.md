@@ -6,6 +6,57 @@ Its companion zero-dependency Python client library & CLI is distributed on PyPI
 
 ---
 
+## Installation
+
+### 1. Home Machine — Cloudmaker Desktop App
+
+Download a prebuilt installer from **[GitHub Releases](https://github.com/alanoursland/cloudmaker/releases)**, or build the installer locally from the `scripts/` folder:
+
+- **Windows**
+  - **Installer**: Download and run **`Cloudmaker-Setup-<version>-x64.exe`** from [Releases](https://github.com/alanoursland/cloudmaker/releases) (installs per-user with no admin prompt, adds Start Menu & Desktop shortcuts, and registers an uninstaller in Windows Settings).
+  - **Build from source**: Run `.\scripts\build-installer.ps1` (outputs `dist\Cloudmaker-Setup-<version>-x64.exe`) or `cargo run --release`.
+- **macOS**
+  - **Installer**: Download **`Cloudmaker-<version>-macos.dmg`** from [Releases](https://github.com/alanoursland/cloudmaker/releases) and drag **Cloudmaker.app** to `Applications`.
+  - **Build from source**: Run `bash ./scripts/package-macos.sh` (outputs `dist/Cloudmaker-<version>-macos.dmg`) or `cargo run --release`.
+- **Linux**
+  - **Debian / Ubuntu (`.deb`)**: Download `cloudmaker_<version>_amd64.deb` from [Releases](https://github.com/alanoursland/cloudmaker/releases) and run `sudo dpkg -i cloudmaker_<version>_amd64.deb` (or extract the portable `cloudmaker-<version>-linux-amd64.tar.gz`).
+  - **Build from source**: Run `bash ./scripts/package-linux.sh` (outputs `.deb` and `.tar.gz` in `dist/`) or `cargo run --release`.
+
+### 2. Cloud Machine — Python API Client (`cloumalib`)
+
+On Google Colab, a GCP VM, or any remote machine (Python 3.9+, zero third-party dependencies):
+
+```bash
+pip install cloumalib
+```
+
+*(You can also click **Install API Client** inside the Cloudmaker desktop UI to copy this command, or drag the bundled `cloumalib.py` directly out of the UI for offline/air-gapped VMs.)*
+
+---
+
+## Quickstart
+
+### 1. Start Cloudmaker
+1. Launch **Cloudmaker**.
+2. Set your **External IP / Host** and **Port** (default `9443`) under **⚙ Settings**:
+   - Check **UPnP Auto-Forward** to have Cloudmaker automatically forward the port on your router and detect your public WAN IP, **or** enter your public WAN IP manually and forward TCP port `9443` on your router.
+3. Click **▶ Start Server** (and allow incoming connections if prompted by your OS firewall).
+
+### 2. Stage Inputs (`IN`)
+- Drag packages, `.whl` files, configs, or datasets from Explorer/Finder directly into the **`IN`** pane (or drop them into `~/CloudmakerVault/in/`).
+
+### 3. Connect Your Cloud Machine
+1. Export or drag the connection files from Cloudmaker:
+   - **Option A — PyPI (`pip install cloumalib`)**: Upload `cloudmaker.key` to `/content` and run `!pip install cloumalib` in your notebook (installs `import cloumalib` + the `cloumalib` CLI).
+   - **Option B — Zero-Install Bundle**: Drag **`⠿ Drag Key + cloumalib.py`** straight into your Colab Files sidebar (or `gcloud compute scp cloudmaker.key cloumalib.py my-vm:~/`) — works even on offline/air-gapped VMs.
+
+### 4. Collect Results (`OUT`)
+- Watch notebook logs stream live in the Cloudmaker bottom bar (click **Logs ▴** to expand).
+- As checkpoints and outputs arrive in the **`OUT`** pane, drag them directly out of Cloudmaker into Explorer/Finder or click **Open Folder**.
+- When your cloud session ends, click **■ Stop Server** or **↻ Rotate Key**.
+
+---
+
 ## Why Cloudmaker Exists
 
 Running GPU workloads on ephemeral cloud machines creates a painful security-versus-reliability tradeoff:
@@ -47,43 +98,6 @@ Home PC (Cloudmaker Desktop App)                     Cloud GPU Runtime (Colab / 
   - 2nd upload: `model.v2.safetensors`
   - 3rd upload: `model.v3.safetensors`
   - Compound extensions: `results.tar.gz` → `results.v2.tar.gz`
-
----
-
-## Installation
-
-1. **Home Machine (Cloudmaker Desktop App)**:
-   - **Windows**: Download and run **`Cloudmaker-Setup-<version>-x64.exe`** from **GitHub Releases** (per-user install, no admin required, adds Start Menu/Desktop shortcuts and Windows Settings uninstaller).
-   - **macOS / Linux**: Download the `.dmg` (macOS) or `.deb` / `.tar.gz` (Linux) from **GitHub Releases**, or build from source with `cargo run --release`.
-2. **Cloud Machine (Google Colab / GCP VM)**:
-   - Install the zero-dependency Python client from PyPI:
-     ```bash
-     pip install cloumalib
-     ```
-   - *(Or drag the bundled `cloumalib.py` directly out of the Cloudmaker UI for offline/air-gapped VMs.)*
-
----
-
-## Quickstart
-
-### 1. Start Cloudmaker
-1. Launch **Cloudmaker**.
-2. Set your **External IP / Host** and **Port** (default `9443`):
-   - Check **UPnP Auto-Forward** to have Cloudmaker automatically forward the port on your router and detect your public WAN IP, **or** enter your public WAN IP manually and forward TCP port `9443` on your router.
-3. Click **Start Server** (and allow incoming connections if prompted by your OS firewall).
-
-### 2. Stage Inputs (`IN`)
-- Drag packages, `.whl` files, configs, or datasets from Explorer/Finder directly into the **`IN`** pane (or drop them into `~/CloudmakerVault/in/`).
-
-### 3. Connect Your Cloud Machine
-1. Export or drag the connection files from Cloudmaker:
-   - **Option A — PyPI (`pip install cloumalib`)**: Upload `cloudmaker.key` to `/content` and run `!pip install cloumalib` in your notebook (zero external dependencies; installs `import cloumalib` + the `cloumalib` CLI).
-   - **Option B — Zero-Install Bundle**: Drag **`⠿ Drag cloudmaker.key + cloumalib.py`** straight into your Colab Files sidebar (or `gcloud compute scp cloudmaker.key cloumalib.py my-vm:~/`) — works even on offline/air-gapped VMs.
-
-### 4. Collect Results (`OUT`)
-- Watch notebook logs stream live in the Cloudmaker console.
-- As checkpoints and outputs arrive in the **`OUT`** pane, drag them directly out of Cloudmaker into Windows Explorer or click **Open Folder**.
-- When your cloud session ends, click **Stop Server** or **Rotate Key**.
 
 ---
 
