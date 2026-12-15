@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
-use eframe::egui::{self, Color32, CornerRadius, RichText, ScrollArea, Sense, Stroke};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
@@ -19,6 +19,26 @@ use crate::vault::{FileEntry, Vault};
 use crate::win_drag::{
     default_config_dir, default_vault_dir, reveal_in_explorer, start_external_file_drag,
 };
+
+// Warm low-glare palette (Choice C)
+const BG_CANVAS: Color32 = Color32::from_rgb(10, 11, 15);
+const BG_CARD: Color32 = Color32::from_rgb(20, 22, 31);
+const BG_PANEL: Color32 = Color32::from_rgb(18, 20, 28);
+const BG_ROW: Color32 = Color32::from_rgb(25, 28, 39);
+const BG_PILL: Color32 = Color32::from_rgb(27, 30, 42);
+const STROKE_SUBTLE: Color32 = Color32::from_rgb(36, 40, 54);
+
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(230, 222, 200);
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 143, 132);
+const INK_DARK: Color32 = Color32::from_rgb(18, 12, 5);
+
+const ACCENT_GREEN: Color32 = Color32::from_rgb(101, 196, 158);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(110, 158, 207);
+const ACCENT_BLUE_BRIGHT: Color32 = Color32::from_rgb(133, 180, 226);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(232, 168, 90);
+const ACCENT_COPPER: Color32 = Color32::from_rgb(217, 145, 72);
+const ACCENT_GOLD: Color32 = Color32::from_rgb(240, 202, 125);
+const ACCENT_RED: Color32 = Color32::from_rgb(198, 98, 86);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -101,13 +121,20 @@ struct ConnectedWorker {
     peer: String,
     host: String,
     gpu: String,
-    last_seen: String,
+    seen_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct LastSavedInfo {
+    stored_path: String,
+    version: u32,
+    saved_at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConsoleTab {
     LiveLogs,
-    Audit,
+    ConnectionLog,
 }
 
 pub struct CloudmakerApp {
@@ -127,10 +154,19 @@ pub struct CloudmakerApp {
     pull_counts: HashMap<String, u32>,
     active_uploads: HashMap<Uuid, ActiveUpload>,
     last_worker: Option<ConnectedWorker>,
+    last_saved: Option<LastSavedInfo>,
+
+    /// Recent activity buckets (6 bars, 0.0..=1.0) + timestamps of recent log lines for rate display
+    activity_bars: [f32; 6],
+    last_activity_bump: Instant,
+    recent_log_timestamps: VecDeque<Instant>,
 
     live_log_text: String,
+    last_log_line: String,
     audit_lines: Vec<String>,
     console_tab: ConsoleTab,
+    logs_expanded: bool,
+    settings_open: bool,
     auto_scroll: bool,
     status_banner: Option<(String, bool)>,
     last_refresh: Instant,
@@ -162,15 +198,22 @@ impl CloudmakerApp {
             pull_counts: HashMap::new(),
             active_uploads: HashMap::new(),
             last_worker: None,
+            last_saved: None,
+            activity_bars: [0.18, 0.18, 0.18, 0.18, 0.18, 0.18],
+            last_activity_bump: Instant::now(),
+            recent_log_timestamps: VecDeque::new(),
             live_log_text: String::new(),
+            last_log_line: String::new(),
             audit_lines: Vec::new(),
             console_tab: ConsoleTab::LiveLogs,
+            logs_expanded: false,
+            settings_open: false,
             auto_scroll: true,
             status_banner: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
         };
         app.push_audit(format!(
-            "Vault ready at {} (active key: {})",
+            "Vault ready at {} (key: {})",
             app.config.vault_dir.display(),
             app.identity.key_id
         ));
@@ -179,9 +222,41 @@ impl CloudmakerApp {
         Ok(app)
     }
 
+    fn record_activity(&mut self, intensity: f32) {
+        self.activity_bars.rotate_left(1);
+        self.activity_bars[5] = intensity.clamp(0.25, 1.0);
+        self.last_activity_bump = Instant::now();
+    }
+
+    fn decay_activity(&mut self) {
+        if self.last_activity_bump.elapsed() >= Duration::from_millis(900) {
+            let baseline = if self.server_handle.is_some() {
+                0.24
+            } else {
+                0.15
+            };
+            for bar in &mut self.activity_bars {
+                *bar = (*bar * 0.82).max(baseline);
+            }
+            self.last_activity_bump = Instant::now();
+        }
+        let cutoff = Instant::now() - Duration::from_secs(60);
+        while self
+            .recent_log_timestamps
+            .front()
+            .is_some_and(|&t| t < cutoff)
+        {
+            self.recent_log_timestamps.pop_front();
+        }
+    }
+
     fn push_audit(&mut self, msg: impl Into<String>) {
         let ts = Local::now().format("%H:%M:%S");
-        self.audit_lines.push(format!("[{ts}] {}", msg.into()));
+        let formatted = format!("[{ts}] {}", msg.into());
+        if self.last_log_line.is_empty() {
+            self.last_log_line = formatted.clone();
+        }
+        self.audit_lines.push(formatted);
         if self.audit_lines.len() > 500 {
             let excess = self.audit_lines.len() - 500;
             self.audit_lines.drain(0..excess);
@@ -206,7 +281,6 @@ impl CloudmakerApp {
 
     /// Writes `cloudmaker.key` + `cloumalib.py` to a directory (used both for explicit export and drag-out).
     fn export_bundle_to_dir(&mut self, target_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        // Ensure cert SAN matches current external_host if user edited the host box
         if self.identity.bound_host != self.config.external_host.trim() {
             self.identity = StoredIdentity::generate(&self.config.external_host)?;
             self.identity.save(&self.identity_path)?;
@@ -247,7 +321,6 @@ impl CloudmakerApp {
         }
         self.config.save();
 
-        // Ensure certificate matches current configured host
         if self.identity.bound_host != self.config.external_host.trim() {
             match StoredIdentity::generate(&self.config.external_host) {
                 Ok(new_id) => {
@@ -266,7 +339,6 @@ impl CloudmakerApp {
                 Ok(lease) => {
                     self.config.external_host = lease.external_ip.to_string();
                     self.config.save();
-                    // Re-bind cert if UPnP discovered a new external WAN IP
                     if self.identity.bound_host != self.config.external_host {
                         if let Ok(new_id) = StoredIdentity::generate(&self.config.external_host) {
                             let _ = new_id.save(&self.identity_path);
@@ -281,7 +353,7 @@ impl CloudmakerApp {
                 }
                 Err(err) => {
                     self.set_banner(
-                        format!("UPnP warning (continuing without UPnP): {err}"),
+                        format!("UPnP unavailable (continuing without UPnP): {err}"),
                         true,
                     );
                 }
@@ -313,17 +385,21 @@ impl CloudmakerApp {
             Ok(handle) => {
                 let addr = handle.local_addr;
                 self.server_handle = Some(handle);
+                self.settings_open = false;
+                self.record_activity(0.55);
                 let _ = self.write_staging_bundle();
                 self.set_banner(
                     format!(
-                        "Listening on {addr} (mTLS 1.3 · external {}:{} · key {})",
-                        self.config.external_host, self.config.port, self.identity.key_id
+                        "Server running on {addr} (external {}:{} · key {})",
+                        self.config.external_host,
+                        self.config.port,
+                        &self.identity.key_id[..8]
                     ),
                     false,
                 );
             }
             Err(err) => {
-                self.set_banner(format!("Failed to start listener: {err}"), true);
+                self.set_banner(format!("Failed to start server: {err}"), true);
             }
         }
     }
@@ -331,7 +407,7 @@ impl CloudmakerApp {
     fn stop_server(&mut self) {
         if let Some(handle) = self.server_handle.take() {
             handle.stop();
-            self.push_audit("Stopped mTLS 1.3 listener");
+            self.push_audit("Stopped server");
         }
         if let Some(lease) = self.upnp_lease.take() {
             unmap_upnp_port(lease.external_port);
@@ -357,8 +433,8 @@ impl CloudmakerApp {
                 let _ = self.write_staging_bundle();
                 self.set_banner(
                     format!(
-                        "Rotated mTLS key (new Key ID: {}). Previous cloudmaker.key files are now revoked.",
-                        self.identity.key_id
+                        "Rotated key (new ID: {}). Previous cloudmaker.key files are revoked.",
+                        &self.identity.key_id[..8]
                     ),
                     false,
                 );
@@ -370,8 +446,7 @@ impl CloudmakerApp {
     }
 
     fn change_vault_dir(&mut self, new_dir: PathBuf) {
-        let was_running = self.server_handle.is_some();
-        if was_running {
+        if self.server_handle.is_some() {
             self.stop_server();
         }
         match Vault::open(&new_dir) {
@@ -380,18 +455,16 @@ impl CloudmakerApp {
                 self.config.save();
                 self.vault = Arc::new(new_vault);
                 self.identity_path = new_dir.join(".identity.json");
-                if let Ok(id) =
-                    StoredIdentity::load_or_generate(&self.identity_path, &self.config.external_host)
-                {
+                if let Ok(id) = StoredIdentity::load_or_generate(
+                    &self.identity_path,
+                    &self.config.external_host,
+                ) {
                     self.identity = id;
                 }
                 self.pull_counts.clear();
                 self.refresh_file_lists();
                 let _ = self.write_staging_bundle();
-                self.set_banner(
-                    format!("Switched vault directory to {}", new_dir.display()),
-                    false,
-                );
+                self.set_banner(format!("Vault changed to {}", new_dir.display()), false);
             }
             Err(err) => {
                 self.set_banner(format!("Failed opening vault directory: {err}"), true);
@@ -405,23 +478,26 @@ impl CloudmakerApp {
             match ev {
                 ServerEvent::Audit(msg) => self.push_audit(msg),
                 ServerEvent::ClientHeartbeat { peer, host, gpu } => {
-                    self.push_audit(format!("Authenticated heartbeat from {host} ({gpu}) [{peer}]"));
+                    self.record_activity(0.5);
+                    self.push_audit(format!("Connected: {host} ({gpu}) [{peer}]"));
                     self.last_worker = Some(ConnectedWorker {
                         peer: peer.to_string(),
                         host,
                         gpu,
-                        last_seen: Local::now().format("%H:%M:%S").to_string(),
+                        seen_at: Instant::now(),
                     });
                 }
                 ServerEvent::FilePulled { peer, path } => {
+                    self.record_activity(0.75);
                     *self.pull_counts.entry(path.clone()).or_insert(0) += 1;
-                    self.push_audit(format!("Cloud pulled in/{path} ({peer})"));
+                    self.push_audit(format!("Downloaded in/{path} ({peer})"));
                 }
                 ServerEvent::UploadStarted {
                     transfer_id,
                     path,
                     total_bytes,
                 } => {
+                    self.record_activity(0.8);
                     self.active_uploads.insert(
                         transfer_id,
                         ActiveUpload {
@@ -435,6 +511,7 @@ impl CloudmakerApp {
                     transfer_id,
                     bytes_received,
                 } => {
+                    self.record_activity(0.95);
                     if let Some(up) = self.active_uploads.get_mut(&transfer_id) {
                         up.bytes_received = bytes_received;
                     }
@@ -445,9 +522,15 @@ impl CloudmakerApp {
                 } => {
                     self.active_uploads.remove(&transfer_id);
                     if let Ok(r) = receipt {
+                        self.record_activity(1.0);
+                        self.last_saved = Some(LastSavedInfo {
+                            stored_path: r.stored_path.clone(),
+                            version: r.version,
+                            saved_at: Instant::now(),
+                        });
                         self.status_banner = Some((
                             format!(
-                                "Received out/{} (v{}, {})",
+                                "Saved out/{} (v{}, {})",
                                 r.stored_path,
                                 r.version,
                                 format_bytes(r.size)
@@ -462,9 +545,14 @@ impl CloudmakerApp {
                     stored_path: _,
                     text,
                 } => {
+                    self.record_activity(0.65);
+                    let ts = Local::now().format("%H:%M:%S");
                     for line in text.lines() {
-                        self.live_log_text
-                            .push_str(&format!("[{stream}] {line}\n"));
+                        let formatted = format!("[{ts} {stream}] {line}");
+                        self.last_log_line = formatted.clone();
+                        self.live_log_text.push_str(&formatted);
+                        self.live_log_text.push('\n');
+                        self.recent_log_timestamps.push_back(Instant::now());
                     }
                     if self.live_log_text.len() > 256 * 1024 {
                         let drain_to = self.live_log_text.len() - 192 * 1024;
@@ -476,6 +564,7 @@ impl CloudmakerApp {
                 }
             }
         }
+        self.decay_activity();
         if should_refresh || self.last_refresh.elapsed() >= Duration::from_secs(3) {
             self.refresh_file_lists();
         }
@@ -493,7 +582,7 @@ impl CloudmakerApp {
                     Ok(copied) => total_staged += copied.len(),
                     Err(err) => {
                         self.set_banner(
-                            format!("Failed staging '{}': {err}", path.display()),
+                            format!("Failed adding '{}': {err}", path.display()),
                             true,
                         );
                     }
@@ -502,10 +591,7 @@ impl CloudmakerApp {
         }
         if total_staged > 0 {
             self.refresh_file_lists();
-            self.set_banner(
-                format!("Staged {total_staged} file(s) into IN/ for cloud download."),
-                false,
-            );
+            self.set_banner(format!("Added {total_staged} file(s) to IN/."), false);
         }
     }
 }
@@ -521,138 +607,228 @@ impl eframe::App for CloudmakerApp {
         self.drain_server_events();
         self.handle_os_file_drops(ctx);
 
+        // Keep relative "Xs ago" timers & activity decay smooth while running
+        if self.server_handle.is_some() || !self.active_uploads.is_empty() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+
         let hovering_external_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
-        // ---------------------------------------------------------------------
-        // Top Header & Connection Control Bar
-        // ---------------------------------------------------------------------
-        egui::TopBottomPanel::top("top_controls")
+        // =====================================================================
+        // Top Hero Status Strip + Action Pills + Collapsible Settings
+        // =====================================================================
+        egui::TopBottomPanel::top("top_overview")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(20, 24, 32))
-                    .inner_margin(egui::Margin::symmetric(16, 12))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 48, 62))),
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin {
+                        left: 16,
+                        right: 16,
+                        top: 14,
+                        bottom: 8,
+                    }),
             )
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new("CLOUDMAKER")
-                            .size(18.0)
-                            .strong()
-                            .color(Color32::from_rgb(235, 242, 255)),
-                    );
-                    ui.add_space(8.0);
-
+                // 4 Hero Status Cards
+                ui.columns(4, |cols| {
+                    // Card 1: Server
                     let is_running = self.server_handle.is_some();
-                    let (badge_bg, badge_fg, badge_text) = if is_running {
-                        (
-                            Color32::from_rgb(20, 74, 50),
-                            Color32::from_rgb(110, 245, 175),
-                            format!("● LISTENING :{}", self.config.port),
-                        )
-                    } else {
-                        (
-                            Color32::from_rgb(45, 50, 62),
-                            Color32::from_rgb(175, 182, 198),
-                            "○ STOPPED".to_string(),
-                        )
-                    };
-                    egui::Frame::new()
-                        .fill(badge_bg)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(badge_text).strong().color(badge_fg));
-                        });
-
-                    if let Some(w) = &self.last_worker {
-                        ui.add_space(6.0);
-                        let worker_badge = egui::Frame::new()
-                            .fill(Color32::from_rgb(26, 52, 84))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "⚡ {} · {} (seen {})",
-                                        w.host, w.gpu, w.last_seen
-                                    ))
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(155, 210, 255)),
-                                );
-                            });
-                        worker_badge
-                            .response
-                            .on_hover_text(format!("Connected remote peer: {}", w.peer));
+                    let server_card = hero_card_frame().show(&mut cols[0], |ui| {
+                        ui.label(
+                            RichText::new("SERVER")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(3.0);
+                        if is_running {
+                            ui.label(
+                                RichText::new(format!("● Running :{}", self.config.port))
+                                    .size(15.0)
+                                    .strong()
+                                    .color(ACCENT_GREEN),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("○ Stopped")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                    let toggle_resp = server_card.response.interact(Sense::click());
+                    if toggle_resp.clicked() {
+                        if is_running {
+                            self.stop_server();
+                        } else {
+                            self.start_server(ctx);
+                        }
                     }
+                    toggle_resp.on_hover_text(if is_running {
+                        "Click to stop server"
+                    } else {
+                        "Click to start server"
+                    });
+
+                    // Card 2: Connected Machine
+                    let worker_card = hero_card_frame().show(&mut cols[1], |ui| {
+                        ui.label(
+                            RichText::new("CONNECTED MACHINE")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(3.0);
+                        if let Some(w) = &self.last_worker {
+                            let short_gpu = w
+                                .gpu
+                                .strip_prefix("NVIDIA ")
+                                .unwrap_or(&w.gpu);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{short_gpu} ({})", w.host))
+                                        .size(14.5)
+                                        .strong()
+                                        .color(ACCENT_AMBER),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("None")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                    if let Some(w) = &self.last_worker {
+                        worker_card.response.on_hover_text(format!(
+                            "Host: {}\nGPU: {}\nPeer: {}\nLast seen: {}",
+                            w.host,
+                            w.gpu,
+                            w.peer,
+                            format_elapsed(w.seen_at.elapsed())
+                        ));
+                    }
+
+                    // Card 3: Last Saved File
+                    let saved_card = hero_card_frame().show(&mut cols[2], |ui| {
+                        ui.label(
+                            RichText::new("LAST SAVED")
+                                .size(11.0)
+                                .strong()
+                                .color(TEXT_MUTED),
+                        );
+                        ui.add_space(3.0);
+                        if let Some(s) = &self.last_saved {
+                            let label = if s.version > 1 {
+                                format!("{} · v{}", format_elapsed(s.saved_at.elapsed()), s.version)
+                            } else {
+                                format_elapsed(s.saved_at.elapsed())
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label)
+                                        .size(15.0)
+                                        .strong()
+                                        .color(ACCENT_GOLD),
+                                )
+                                .truncate(),
+                            );
+                        } else if let Some(latest) = self
+                            .out_files
+                            .iter()
+                            .max_by_key(|e| e.mtime_ms)
+                        {
+                            let file_name = Path::new(&latest.path)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&latest.path);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(file_name)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(ACCENT_GOLD),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("None yet")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                        }
+                    });
+                    if let Some(s) = &self.last_saved {
+                        saved_card
+                            .response
+                            .on_hover_text(format!("Latest saved file: out/{}", s.stored_path));
+                    }
+
+                    // Card 4: Activity + TLS 1.3 Bars
+                    hero_card_frame().show(&mut cols[3], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("ACTIVITY")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new("TLS 1.3")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(TEXT_MUTED),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                        draw_activity_bars(
+                            ui,
+                            &self.activity_bars,
+                            self.server_handle.is_some(),
+                            !self.active_uploads.is_empty(),
+                        );
+                    });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
-                // Network row
+                // Action Pill Strip
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+
                     let is_running = self.server_handle.is_some();
-
-                    ui.label(RichText::new("External IP / Host:").color(Color32::from_gray(190)));
-                    ui.add_enabled(
-                        !is_running,
-                        egui::TextEdit::singleline(&mut self.config.external_host)
-                            .desired_width(145.0),
-                    );
-
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("Port:").color(Color32::from_gray(190)));
-                    ui.add_enabled(
-                        !is_running,
-                        egui::DragValue::new(&mut self.config.port).range(1024..=65535),
-                    );
-
-                    ui.add_space(6.0);
-                    ui.add_enabled(
-                        !is_running,
-                        egui::Checkbox::new(&mut self.config.enable_upnp, "UPnP Auto-Forward"),
-                    );
-
-                    ui.add_space(10.0);
                     if is_running {
-                        let btn = egui::Button::new(
-                            RichText::new("■ Stop Server")
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(Color32::from_rgb(168, 52, 58));
-                        if ui.add(btn).clicked() {
+                        let stop_btn = pill_button("■ Stop Server", ACCENT_RED, Color32::WHITE);
+                        if ui.add(stop_btn).clicked() {
                             self.stop_server();
                         }
                     } else {
-                        let btn = egui::Button::new(
-                            RichText::new("▶ Start Server")
-                                .strong()
-                                .color(Color32::from_rgb(12, 24, 18)),
-                        )
-                        .fill(Color32::from_rgb(76, 214, 142));
-                        if ui.add(btn).clicked() {
+                        let start_btn = pill_button("▶ Start Server", ACCENT_GREEN, INK_DARK);
+                        if ui.add(start_btn).clicked() {
                             self.start_server(ctx);
                         }
                     }
 
-                    ui.separator();
-
-                    // Draggable Connection Bundle Chip
                     let drag_chip = ui.add(
-                        egui::Button::new(
-                            RichText::new("⠿ Drag cloudmaker.key + cloumalib.py")
-                                .strong()
-                                .color(Color32::from_rgb(225, 236, 255)),
-                        )
-                        .fill(Color32::from_rgb(44, 78, 134))
-                        .sense(Sense::click_and_drag()),
+                        pill_button("⠿ Drag Key + cloumalib.py", ACCENT_COPPER, INK_DARK)
+                            .sense(Sense::click_and_drag()),
                     );
                     if drag_chip.drag_started() {
                         match self.write_staging_bundle() {
                             Ok((key_p, py_p)) => {
                                 if let Err(err) = start_external_file_drag(&[key_p, py_p]) {
-                                    self.set_banner(format!("Drag-out error: {err}"), true);
+                                    self.set_banner(format!("Drag error: {err}"), true);
                                 }
                             }
                             Err(err) => self.set_banner(format!("Bundle error: {err}"), true),
@@ -666,7 +842,10 @@ impl eframe::App for CloudmakerApp {
                         "Drag directly into Google Colab's Files sidebar (or Desktop) to drop cloudmaker.key and cloumalib.py",
                     );
 
-                    if ui.button("Export Bundle...").clicked() {
+                    if ui
+                        .add(pill_button("Export Files...", BG_PILL, TEXT_PRIMARY))
+                        .clicked()
+                    {
                         if let Some(dir) = rfd::FileDialog::new()
                             .set_title("Export cloudmaker.key and cloumalib.py")
                             .pick_folder()
@@ -687,8 +866,8 @@ impl eframe::App for CloudmakerApp {
                     }
 
                     if ui
-                        .button("Copy Colab Snippet")
-                        .on_hover_text("Copy ready-to-run Python bootstrap cell to clipboard")
+                        .add(pill_button("Copy Colab Code", BG_PILL, TEXT_PRIMARY))
+                        .on_hover_text("Copy ready-to-run Python setup cell to clipboard")
                         .clicked()
                     {
                         let snippet = concat!(
@@ -700,234 +879,413 @@ impl eframe::App for CloudmakerApp {
                             "    print(\"Connected to Cloudmaker!\")\n",
                         );
                         ctx.copy_text(snippet.to_string());
-                        self.set_banner("Copied Colab Python snippet to clipboard.", false);
+                        self.set_banner("Copied Colab code to clipboard.", false);
                     }
 
                     if ui
-                        .button(format!("↻ Rotate Key ({})", &self.identity.key_id[..8]))
-                        .on_hover_text("Generate new mTLS certificates and immediately revoke old cloudmaker.key files")
+                        .add(pill_button(
+                            &format!("↻ Rotate Key ({})", &self.identity.key_id[..6]),
+                            BG_PILL,
+                            ACCENT_AMBER,
+                        ))
+                        .on_hover_text("Generate new certificates and revoke previous cloudmaker.key files")
                         .clicked()
                     {
                         self.rotate_key();
                     }
-                });
 
-                if let Some((msg, is_err)) = &self.status_banner {
-                    ui.add_space(6.0);
-                    let color = if *is_err {
-                        Color32::from_rgb(255, 145, 145)
+                    let settings_fg = if self.settings_open {
+                        ACCENT_GOLD
                     } else {
-                        Color32::from_rgb(160, 220, 185)
+                        TEXT_PRIMARY
                     };
-                    ui.label(RichText::new(msg).size(12.0).color(color));
-                }
-            });
-
-        // ---------------------------------------------------------------------
-        // Bottom Drawer: Live Cloud Logs & Security Audit
-        // ---------------------------------------------------------------------
-        egui::TopBottomPanel::bottom("bottom_console")
-            .resizable(true)
-            .default_height(175.0)
-            .min_height(110.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(16, 19, 25))
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(42, 48, 62))),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(
-                        &mut self.console_tab,
-                        ConsoleTab::LiveLogs,
-                        RichText::new("Live Cloud Logs").strong(),
-                    );
-                    ui.selectable_value(
-                        &mut self.console_tab,
-                        ConsoleTab::Audit,
-                        RichText::new(format!("Security & Audit ({})", self.audit_lines.len()))
-                            .strong(),
-                    );
-
-                    ui.separator();
-                    ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
-                    if ui.small_button("Clear View").clicked() {
-                        match self.console_tab {
-                            ConsoleTab::LiveLogs => self.live_log_text.clear(),
-                            ConsoleTab::Audit => self.audit_lines.clear(),
-                        }
+                    if ui
+                        .add(pill_button("⚙ Settings", BG_PILL, settings_fg))
+                        .clicked()
+                    {
+                        self.settings_open = !self.settings_open;
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Change Vault...").clicked() {
-                            if let Some(folder) = rfd::FileDialog::new()
-                                .set_title("Choose Cloudmaker Vault Folder")
-                                .pick_folder()
-                            {
-                                self.change_vault_dir(folder);
-                            }
-                        }
+                        let upnp_tag = if self.upnp_lease.is_some() {
+                            " (UPnP)"
+                        } else {
+                            ""
+                        };
                         ui.label(
-                            RichText::new(format!("Vault: {}", self.config.vault_dir.display()))
-                                .size(11.5)
-                                .color(Color32::from_gray(150)),
+                            RichText::new(format!(
+                                "{}:{}{} · {}",
+                                self.config.external_host,
+                                self.config.port,
+                                upnp_tag,
+                                self.config.vault_dir.display()
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(TEXT_MUTED),
                         );
                     });
                 });
 
-                ui.add_space(4.0);
-                ScrollArea::vertical()
-                    .id_salt("console_scroll")
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(self.auto_scroll)
-                    .show(ui, |ui| {
-                        match self.console_tab {
-                            ConsoleTab::LiveLogs => {
-                                if self.live_log_text.is_empty() {
+                // Collapsible Settings Drawer
+                if self.settings_open {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(BG_CARD)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            let is_running = self.server_handle.is_some();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("External IP / Host:").color(TEXT_MUTED));
+                                ui.add_enabled(
+                                    !is_running,
+                                    egui::TextEdit::singleline(&mut self.config.external_host)
+                                        .desired_width(150.0),
+                                );
+
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Port:").color(TEXT_MUTED));
+                                ui.add_enabled(
+                                    !is_running,
+                                    egui::DragValue::new(&mut self.config.port)
+                                        .range(1024..=65535),
+                                );
+
+                                ui.add_space(8.0);
+                                ui.add_enabled(
+                                    !is_running,
+                                    egui::Checkbox::new(
+                                        &mut self.config.enable_upnp,
+                                        "UPnP Auto-Forward",
+                                    ),
+                                );
+
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Vault: {}",
+                                        self.config.vault_dir.display()
+                                    ))
+                                    .color(TEXT_MUTED),
+                                );
+                                if ui.button("Change Folder...").clicked() {
+                                    if let Some(folder) = rfd::FileDialog::new()
+                                        .set_title("Choose Cloudmaker Vault Folder")
+                                        .pick_folder()
+                                    {
+                                        self.change_vault_dir(folder);
+                                    }
+                                }
+
+                                if is_running {
                                     ui.label(
-                                        RichText::new(
-                                            "Waiting for remote log streams (cm.tee_stdout() or cm.log())...",
-                                        )
-                                        .italics()
-                                        .color(Color32::from_gray(115)),
-                                    );
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&self.live_log_text)
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(Color32::from_rgb(215, 226, 240)),
-                                        )
-                                        .selectable(true),
+                                        RichText::new("(Stop server to edit host/port)")
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
                                     );
                                 }
-                            }
-                            ConsoleTab::Audit => {
-                                let joined = self.audit_lines.join("\n");
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(joined)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(190, 205, 225)),
-                                    )
-                                    .selectable(true),
-                                );
-                            }
-                        }
-                    });
+                            });
+                        });
+                }
+
+                if let Some((msg, is_err)) = &self.status_banner {
+                    ui.add_space(6.0);
+                    let color = if *is_err { ACCENT_RED } else { ACCENT_GREEN };
+                    ui.label(RichText::new(msg).size(12.0).color(color));
+                }
             });
 
-        // ---------------------------------------------------------------------
-        // Central Two-Column Dropbox View (`IN` | `OUT`)
-        // ---------------------------------------------------------------------
+        // =====================================================================
+        // Bottom Log Bar (Compact 1-Line Ticker by Default, Expandable Drawer)
+        // =====================================================================
+        if self.logs_expanded {
+            egui::TopBottomPanel::bottom("expanded_logs")
+                .resizable(true)
+                .default_height(190.0)
+                .min_height(120.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_CANVAS)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 4,
+                            bottom: 12,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.console_tab,
+                                    ConsoleTab::LiveLogs,
+                                    RichText::new("Live Logs").strong(),
+                                );
+                                ui.selectable_value(
+                                    &mut self.console_tab,
+                                    ConsoleTab::ConnectionLog,
+                                    RichText::new(format!(
+                                        "Connection Log ({})",
+                                        self.audit_lines.len()
+                                    ))
+                                    .strong(),
+                                );
+                                ui.separator();
+                                ui.checkbox(&mut self.auto_scroll, "Auto-scroll");
+                                if ui.small_button("Clear").clicked() {
+                                    match self.console_tab {
+                                        ConsoleTab::LiveLogs => {
+                                            self.live_log_text.clear();
+                                            self.last_log_line.clear();
+                                        }
+                                        ConsoleTab::ConnectionLog => self.audit_lines.clear(),
+                                    }
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Collapse ▾").clicked() {
+                                            self.logs_expanded = false;
+                                        }
+                                        let rate = self.recent_log_timestamps.len();
+                                        ui.label(
+                                            RichText::new(format!("{rate} lines/min"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(ACCENT_AMBER),
+                                        );
+                                    },
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            ScrollArea::vertical()
+                                .id_salt("expanded_log_scroll")
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(self.auto_scroll)
+                                .show(ui, |ui| match self.console_tab {
+                                    ConsoleTab::LiveLogs => {
+                                        if self.live_log_text.is_empty() {
+                                            ui.label(
+                                                RichText::new(
+                                                    "No remote logs yet (stream output with cm.tee_stdout() or cm.log()).",
+                                                )
+                                                .color(TEXT_MUTED),
+                                            );
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&self.live_log_text)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .selectable(true),
+                                            );
+                                        }
+                                    }
+                                    ConsoleTab::ConnectionLog => {
+                                        let joined = self.audit_lines.join("\n");
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(joined)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    }
+                                });
+                        });
+                });
+        } else {
+            egui::TopBottomPanel::bottom("compact_log_bar")
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG_CANVAS)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 16,
+                            top: 2,
+                            bottom: 12,
+                        }),
+                )
+                .show(ctx, |ui| {
+                    let bar_resp = egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let preview = if !self.last_log_line.is_empty() {
+                                    self.last_log_line.as_str()
+                                } else {
+                                    "Ready — waiting for remote logs or file transfers"
+                                };
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Logs ▴").clicked() {
+                                            self.logs_expanded = true;
+                                        }
+                                        let rate = self.recent_log_timestamps.len();
+                                        ui.label(
+                                            RichText::new(format!("{rate} lines/min"))
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(ACCENT_AMBER),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(preview)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(TEXT_MUTED),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    if bar_resp.response.interact(Sense::click()).clicked() {
+                        self.logs_expanded = true;
+                    }
+                });
+        }
+
+        // =====================================================================
+        // Center Two-Column Vault (`IN` | `OUT`) with Left Accent Stripes
+        // =====================================================================
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 28, 37))
-                    .inner_margin(egui::Margin::symmetric(16, 14)),
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(16, 6)),
             )
             .show(ctx, |ui| {
                 let avail_h = ui.available_height();
                 ui.columns(2, |cols| {
-                    // =========================================================
-                    // LEFT COLUMN: IN/ (Staged Packages -> Cloud Reads Only)
-                    // =========================================================
-                    let in_border = if hovering_external_files {
-                        Stroke::new(2.0, Color32::from_rgb(90, 195, 255))
+                    // ---------------------------------------------------------
+                    // LEFT COLUMN: IN · Input Files (Read-Only)
+                    // ---------------------------------------------------------
+                    let in_stroke = if hovering_external_files {
+                        Stroke::new(2.0, ACCENT_BLUE_BRIGHT)
                     } else {
-                        Stroke::new(1.0, Color32::from_rgb(48, 56, 72))
+                        Stroke::new(1.0, STROKE_SUBTLE)
                     };
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(19, 23, 31))
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(in_border)
-                        .inner_margin(egui::Margin::same(12))
+                    let in_frame = egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(in_stroke)
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 12,
+                            top: 12,
+                            bottom: 12,
+                        })
                         .show(&mut cols[0], |ui| {
-                            ui.set_min_height(avail_h - 28.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("📥 IN — Staged for Cloud")
-                                        .size(15.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(140, 210, 255)),
-                                );
-                                ui.label(
-                                    RichText::new("(Cloud Read-Only)")
-                                        .size(12.0)
-                                        .color(Color32::from_gray(145)),
-                                );
-                            });
+                            ui.set_min_height((avail_h - 26.0).max(120.0));
 
-                            ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("+ Add Files").clicked() {
-                                    if let Some(files) = rfd::FileDialog::new()
-                                        .set_title("Stage Files into IN/")
-                                        .pick_files()
-                                    {
-                                        let mut count = 0usize;
-                                        for f in files {
-                                            if let Ok(c) = self.vault.stage_local_path_to_in(&f) {
-                                                count += c.len();
-                                            }
+                                ui.label(
+                                    RichText::new(format!(
+                                        "IN · Input Files ({})",
+                                        self.in_files.len()
+                                    ))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(ACCENT_BLUE_BRIGHT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Open Folder").clicked() {
+                                            reveal_in_explorer(self.vault.in_dir());
                                         }
-                                        self.refresh_file_lists();
-                                        if count > 0 {
-                                            self.set_banner(
-                                                format!("Staged {count} file(s) into IN/."),
-                                                false,
-                                            );
-                                        }
-                                    }
-                                }
-                                if ui.button("+ Add Folder").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new()
-                                        .set_title("Stage Folder into IN/")
-                                        .pick_folder()
-                                    {
-                                        match self.vault.stage_local_path_to_in(&dir) {
-                                            Ok(c) => {
-                                                self.refresh_file_lists();
-                                                self.set_banner(
-                                                    format!(
-                                                        "Staged folder ({} file(s)) into IN/.",
-                                                        c.len()
+                                        if ui.small_button("+ Folder").clicked() {
+                                            if let Some(dir) = rfd::FileDialog::new()
+                                                .set_title("Add Folder to IN/")
+                                                .pick_folder()
+                                            {
+                                                match self.vault.stage_local_path_to_in(&dir) {
+                                                    Ok(c) => {
+                                                        self.refresh_file_lists();
+                                                        self.set_banner(
+                                                            format!(
+                                                                "Added folder ({} file(s)) to IN/.",
+                                                                c.len()
+                                                            ),
+                                                            false,
+                                                        );
+                                                    }
+                                                    Err(err) => self.set_banner(
+                                                        format!("Add error: {err}"),
+                                                        true,
                                                     ),
-                                                    false,
-                                                );
+                                                }
                                             }
-                                            Err(err) => self
-                                                .set_banner(format!("Stage error: {err}"), true),
                                         }
-                                    }
-                                }
-                                if ui.button("Open Folder").clicked() {
-                                    reveal_in_explorer(self.vault.in_dir());
-                                }
-                                if ui.button("Refresh").clicked() {
-                                    self.refresh_file_lists();
-                                }
+                                        if ui.small_button("+ Files").clicked() {
+                                            if let Some(files) = rfd::FileDialog::new()
+                                                .set_title("Add Files to IN/")
+                                                .pick_files()
+                                            {
+                                                let mut count = 0usize;
+                                                for f in files {
+                                                    if let Ok(c) =
+                                                        self.vault.stage_local_path_to_in(&f)
+                                                    {
+                                                        count += c.len();
+                                                    }
+                                                }
+                                                self.refresh_file_lists();
+                                                if count > 0 {
+                                                    self.set_banner(
+                                                        format!("Added {count} file(s) to IN/."),
+                                                        false,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new("Read-Only")
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    },
+                                );
                             });
 
                             ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
 
                             if hovering_external_files {
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(24, 58, 92))
+                                    .fill(Color32::from_rgb(24, 42, 64))
                                     .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::same(12))
+                                    .inner_margin(egui::Margin::same(10))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            RichText::new(
-                                                "⬇ Release mouse to stage dropped files into IN/",
-                                            )
-                                            .strong()
-                                            .color(Color32::from_rgb(170, 230, 255)),
+                                            RichText::new("⬇ Release to add dropped files to IN/")
+                                                .strong()
+                                                .color(ACCENT_BLUE_BRIGHT),
                                         );
                                     });
                                 ui.add_space(6.0);
@@ -944,17 +1302,18 @@ impl eframe::App for CloudmakerApp {
                                         ui.add_space(36.0);
                                         ui.vertical_centered(|ui| {
                                             ui.label(
-                                                RichText::new("Drop packages, wheels, or datasets here")
-                                                    .size(14.0)
-                                                    .color(Color32::from_gray(145)),
+                                                RichText::new(
+                                                    "Drop files or folders here for the cloud machine",
+                                                )
+                                                .size(13.5)
+                                                .color(TEXT_MUTED),
                                             );
                                             ui.add_space(4.0);
                                             ui.label(
-                                                RichText::new(
-                                                    "Your cloud machine can pull these with cm.pull_all()",
-                                                )
-                                                .size(12.0)
-                                                .color(Color32::from_gray(110)),
+                                                RichText::new("Download remotely with cm.pull_all()")
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(108, 105, 98)),
                                             );
                                         });
                                     } else {
@@ -964,12 +1323,10 @@ impl eframe::App for CloudmakerApp {
                                                 .get(&entry.path)
                                                 .copied()
                                                 .unwrap_or(0);
-                                            if let Some(rm) =
-                                                render_in_file_row(ui, entry, pulls)
-                                            {
+                                            if let Some(rm) = render_in_file_row(ui, entry, pulls) {
                                                 path_to_remove = Some(rm);
                                             }
-                                            ui.add_space(4.0);
+                                            ui.add_space(5.0);
                                         }
                                     }
                                 });
@@ -978,73 +1335,85 @@ impl eframe::App for CloudmakerApp {
                                 if std::fs::remove_file(&rm_path).is_ok() {
                                     self.refresh_file_lists();
                                     self.push_audit(format!(
-                                        "Removed local staged file {}",
+                                        "Removed local input file {}",
                                         rm_path.display()
                                     ));
                                 }
                             }
                         });
+                    paint_left_accent_stripe(cols[0].painter(), in_frame.response.rect, ACCENT_BLUE);
 
-                    // =========================================================
-                    // RIGHT COLUMN: OUT/ (Cloud Writes Only · Versioned · Drag Out)
-                    // =========================================================
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(19, 23, 31))
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(48, 56, 72)))
-                        .inner_margin(egui::Margin::same(12))
+                    // ---------------------------------------------------------
+                    // RIGHT COLUMN: OUT · Saved Results (Write-Only · Versioned)
+                    // ---------------------------------------------------------
+                    let total_out_bytes: u64 = self.out_files.iter().map(|f| f.size).sum();
+                    let out_title = if self.out_files.is_empty() {
+                        "OUT · Saved Results (0)".to_string()
+                    } else {
+                        format!(
+                            "OUT · Saved Results ({} · {})",
+                            self.out_files.len(),
+                            format_bytes(total_out_bytes)
+                        )
+                    };
+
+                    let out_frame = egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .corner_radius(CornerRadius::same(12))
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 12,
+                            top: 12,
+                            bottom: 12,
+                        })
                         .show(&mut cols[1], |ui| {
-                            ui.set_min_height(avail_h - 28.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("📤 OUT — Results from Cloud")
-                                        .size(15.0)
-                                        .strong()
-                                        .color(Color32::from_rgb(130, 240, 185)),
-                                );
-                                ui.label(
-                                    RichText::new("(Write-Only · Versioned · No Delete)")
-                                        .size(12.0)
-                                        .color(Color32::from_gray(145)),
-                                );
-                            });
+                            ui.set_min_height((avail_h - 26.0).max(120.0));
 
-                            ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                if ui.button("Open Folder").clicked() {
-                                    reveal_in_explorer(self.vault.out_dir());
-                                }
-                                if ui.button("Refresh").clicked() {
-                                    self.refresh_file_lists();
-                                }
                                 ui.label(
-                                    RichText::new("Drag any file row out to Desktop / Explorer")
-                                        .size(12.0)
-                                        .color(Color32::from_gray(135)),
+                                    RichText::new(out_title)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(ACCENT_GREEN),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Refresh").clicked() {
+                                            self.refresh_file_lists();
+                                        }
+                                        if ui.small_button("Open Folder").clicked() {
+                                            reveal_in_explorer(self.vault.out_dir());
+                                        }
+                                        ui.label(
+                                            RichText::new("Drag Out ↗")
+                                                .size(11.5)
+                                                .color(TEXT_MUTED),
+                                        );
+                                    },
                                 );
                             });
 
                             ui.add_space(8.0);
-                            ui.separator();
-                            ui.add_space(6.0);
 
-                            // Live in-flight uploads
+                            // Active incoming uploads
                             if !self.active_uploads.is_empty() {
                                 for up in self.active_uploads.values() {
                                     egui::Frame::new()
-                                        .fill(Color32::from_rgb(24, 52, 42))
-                                        .corner_radius(CornerRadius::same(6))
+                                        .fill(Color32::from_rgb(20, 42, 34))
+                                        .corner_radius(CornerRadius::same(8))
                                         .inner_margin(egui::Margin::symmetric(10, 6))
                                         .show(ui, |ui| {
                                             let progress_label = match up.total_bytes {
                                                 Some(tot) if tot > 0 => format!(
-                                                    "⬆ Receiving {} — {} / {}",
+                                                    "⬆ Saving {} — {} / {}",
                                                     up.path,
                                                     format_bytes(up.bytes_received),
                                                     format_bytes(tot)
                                                 ),
                                                 _ => format!(
-                                                    "⬆ Receiving {} — {}",
+                                                    "⬆ Saving {} — {}",
                                                     up.path,
                                                     format_bytes(up.bytes_received)
                                                 ),
@@ -1052,7 +1421,7 @@ impl eframe::App for CloudmakerApp {
                                             ui.label(
                                                 RichText::new(progress_label)
                                                     .size(12.0)
-                                                    .color(Color32::from_rgb(155, 245, 195)),
+                                                    .color(ACCENT_GREEN),
                                             );
                                             if let Some(tot) = up.total_bytes {
                                                 if tot > 0 {
@@ -1063,7 +1432,7 @@ impl eframe::App for CloudmakerApp {
                                                 }
                                             }
                                         });
-                                    ui.add_space(4.0);
+                                    ui.add_space(5.0);
                                 }
                             }
 
@@ -1078,17 +1447,18 @@ impl eframe::App for CloudmakerApp {
                                         ui.add_space(36.0);
                                         ui.vertical_centered(|ui| {
                                             ui.label(
-                                                RichText::new("No cloud results received yet")
-                                                    .size(14.0)
-                                                    .color(Color32::from_gray(145)),
+                                                RichText::new("No results saved yet")
+                                                    .size(13.5)
+                                                    .color(TEXT_MUTED),
                                             );
                                             ui.add_space(4.0);
                                             ui.label(
                                                 RichText::new(
-                                                    "Checkpoints & logs pushed via cm.push() or cm.watch_dir() appear here",
+                                                    "Files uploaded via cm.push() or cm.watch_dir() appear here",
                                                 )
-                                                .size(12.0)
-                                                .color(Color32::from_gray(110)),
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(108, 105, 98)),
                                             );
                                         });
                                     } else {
@@ -1096,33 +1466,90 @@ impl eframe::App for CloudmakerApp {
                                             if let Err(err) = render_out_file_row(ui, entry) {
                                                 drag_err = Some(err.to_string());
                                             }
-                                            ui.add_space(4.0);
+                                            ui.add_space(5.0);
                                         }
                                     }
                                 });
 
                             if let Some(err) = drag_err {
-                                self.set_banner(format!("Drag-out failed: {err}"), true);
+                                self.set_banner(format!("Drag error: {err}"), true);
                             }
                         });
+                    paint_left_accent_stripe(
+                        cols[1].painter(),
+                        out_frame.response.rect,
+                        ACCENT_GREEN,
+                    );
                 });
             });
+    }
+}
+
+fn hero_card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .corner_radius(CornerRadius::same(11))
+        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+        .inner_margin(egui::Margin::symmetric(12, 9))
+}
+
+fn pill_button(label: &str, bg: Color32, fg: Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.to_string()).size(12.0).strong().color(fg))
+        .fill(bg)
+        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+        .corner_radius(CornerRadius::same(16))
+}
+
+fn paint_left_accent_stripe(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let stripe = Rect::from_min_max(
+        Pos2::new(rect.left() + 1.0, rect.top() + 8.0),
+        Pos2::new(rect.left() + 5.0, rect.bottom() - 8.0),
+    );
+    painter.rect_filled(stripe, CornerRadius::same(2), color);
+}
+
+fn draw_activity_bars(ui: &mut egui::Ui, bars: &[f32; 6], running: bool, uploading: bool) {
+    let desired = Vec2::new(ui.available_width().max(48.0), 17.0);
+    let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    let gap = 4.0;
+    let n = bars.len() as f32;
+    let bar_w = ((rect.width() - gap * (n - 1.0)) / n).max(3.0);
+
+    for (i, &level) in bars.iter().enumerate() {
+        let h = (rect.height() * level.clamp(0.15, 1.0)).max(3.0);
+        let x = rect.left() + i as f32 * (bar_w + gap);
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(x, rect.bottom() - h),
+            Pos2::new(x + bar_w, rect.bottom()),
+        );
+        let color = if !running {
+            Color32::from_rgb(52, 56, 70)
+        } else if uploading && i == bars.len() - 1 {
+            ACCENT_AMBER
+        } else if level > 0.65 {
+            ACCENT_AMBER
+        } else {
+            ACCENT_GREEN
+        };
+        painter.rect_filled(bar_rect, CornerRadius::same(2), color);
     }
 }
 
 fn render_in_file_row(ui: &mut egui::Ui, entry: &FileEntry, pulls: u32) -> Option<PathBuf> {
     let mut remove_target = None;
     egui::Frame::new()
-        .fill(Color32::from_rgb(28, 33, 44))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(10, 6))
+        .fill(BG_ROW)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let drag_btn = ui.add(
                     egui::Label::new(
                         RichText::new(format!("⠿ {}", entry.path))
                             .strong()
-                            .color(Color32::from_rgb(225, 232, 245)),
+                            .color(TEXT_PRIMARY),
                     )
                     .sense(Sense::click_and_drag()),
                 );
@@ -1133,18 +1560,10 @@ fn render_in_file_row(ui: &mut egui::Ui, entry: &FileEntry, pulls: u32) -> Optio
                 }
                 drag_btn.on_hover_text("Drag out to Explorer, or double-click to reveal on disk");
 
-                if pulls > 0 {
-                    ui.label(
-                        RichText::new(format!("pulled {pulls}×"))
-                            .size(11.0)
-                            .color(Color32::from_rgb(120, 210, 255)),
-                    );
-                }
-
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .small_button("×")
-                        .on_hover_text("Remove from local IN/ staging folder")
+                        .on_hover_text("Remove from IN/ folder")
                         .clicked()
                     {
                         remove_target = Some(entry.full_path.clone());
@@ -1155,9 +1574,18 @@ fn render_in_file_row(ui: &mut egui::Ui, entry: &FileEntry, pulls: u32) -> Optio
                             format_bytes(entry.size),
                             format_mtime(entry.mtime_ms)
                         ))
-                        .size(11.5)
-                        .color(Color32::from_gray(145)),
+                        .monospace()
+                        .size(11.0)
+                        .color(TEXT_MUTED),
                     );
+                    if pulls > 0 {
+                        ui.label(
+                            RichText::new(format!("{pulls}× pulled"))
+                                .monospace()
+                                .size(11.0)
+                                .color(ACCENT_BLUE_BRIGHT),
+                        );
+                    }
                 });
             });
         });
@@ -1166,17 +1594,17 @@ fn render_in_file_row(ui: &mut egui::Ui, entry: &FileEntry, pulls: u32) -> Optio
 
 fn render_out_file_row(ui: &mut egui::Ui, entry: &FileEntry) -> Result<()> {
     let mut drag_result = Ok(());
-    let frame_resp = egui::Frame::new()
-        .fill(Color32::from_rgb(28, 33, 44))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(10, 6))
+    egui::Frame::new()
+        .fill(BG_ROW)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let drag_label = ui.add(
                     egui::Label::new(
                         RichText::new(format!("⠿ {}", entry.path))
                             .strong()
-                            .color(Color32::from_rgb(225, 238, 230)),
+                            .color(TEXT_PRIMARY),
                     )
                     .sense(Sense::click_and_drag()),
                 );
@@ -1187,22 +1615,7 @@ fn render_out_file_row(ui: &mut egui::Ui, entry: &FileEntry) -> Result<()> {
                     reveal_in_explorer(&entry.full_path);
                 }
                 drag_label
-                    .on_hover_text("Drag file directly out to Desktop/Explorer, or double-click to reveal");
-
-                if entry.version > 1 {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(76, 56, 20))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("v{}", entry.version))
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Color32::from_rgb(255, 212, 115)),
-                            );
-                        });
-                }
+                    .on_hover_text("Drag directly out to Desktop/Explorer, or double-click to reveal");
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
@@ -1211,22 +1624,56 @@ fn render_out_file_row(ui: &mut egui::Ui, entry: &FileEntry) -> Result<()> {
                             format_bytes(entry.size),
                             format_mtime(entry.mtime_ms)
                         ))
-                        .size(11.5)
-                        .color(Color32::from_gray(148)),
+                        .monospace()
+                        .size(11.0)
+                        .color(TEXT_MUTED),
                     );
+
+                    if entry.version > 1 {
+                        ui.label(
+                            RichText::new(format!("v{}", entry.version))
+                                .monospace()
+                                .size(11.5)
+                                .strong()
+                                .color(ACCENT_GOLD),
+                        );
+                    }
                 });
             });
         });
-
-    let _ = frame_resp;
     drag_result
 }
 
 fn configure_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(20, 24, 32);
-    visuals.panel_fill = Color32::from_rgb(24, 28, 37);
+    visuals.window_fill = BG_CANVAS;
+    visuals.panel_fill = BG_CANVAS;
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = BG_PILL;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(36, 40, 56);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, ACCENT_GOLD);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(44, 48, 66);
+    visuals.selection.bg_fill = Color32::from_rgb(56, 76, 108);
     ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.button_padding = Vec2::new(11.0, 5.0);
+    ctx.set_style(style);
+}
+
+fn format_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 5 {
+        "Just now".to_string()
+    } else if secs < 60 {
+        format!("{secs}s ago")
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else {
+        format!("{}h {}m ago", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
