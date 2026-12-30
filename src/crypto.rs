@@ -523,7 +523,9 @@ fn sign_server_leaf(
     server_leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     server_leaf_params.not_before = date_time_ymd(2024, 1, 1);
     server_leaf_params.not_after = date_time_ymd(2036, 1, 1);
-    server_leaf_params.serial_number = Some(SerialNumber::from(2u64));
+    // Leave `serial_number = None` so `rcgen` mints a fresh random 20-byte RFC 5280 serial
+    // every time the server leaf certificate is generated or refreshed under the same Server CA.
+    server_leaf_params.serial_number = None;
     let mut s_leaf_dn = DistinguishedName::new();
     s_leaf_dn.push(DnType::CommonName, clean_host);
     server_leaf_params.distinguished_name = s_leaf_dn;

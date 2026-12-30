@@ -25,24 +25,82 @@ pub fn normalize_peer_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+/// Enables `SO_EXCLUSIVEADDRUSE` on Windows so no other process (including an `AF_INET` `0.0.0.0`
+/// socket overlapping a dual-stack `AF_INET6` `[::]` listener) can hijack or share the bound port.
+#[cfg(windows)]
+fn set_windows_exclusive_addr_use(sock: &Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_REUSEADDR: i32 = 0x0004;
+    const SO_EXCLUSIVEADDRUSE: i32 = !SO_REUSEADDR;
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(
+            s: usize,
+            level: i32,
+            optname: i32,
+            optval: *const u8,
+            optlen: i32,
+        ) -> i32;
+    }
+
+    let optval: i32 = 1;
+    let rc = unsafe {
+        setsockopt(
+            sock.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&raw const optval).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Binds a Tokio `TcpListener` that accepts both IPv6 and IPv4 connections when given an unspecified
-/// wildcard address (`0.0.0.0:port` or `[::]:port`), falling back cleanly to IPv4 if IPv6 is disabled.
+/// wildcard address (`0.0.0.0:port` or `[::]:port`), falling back cleanly to IPv4 only if IPv6 is unavailable.
 ///
-/// Note: `SO_REUSEADDR` is enabled only on Unix (`#[cfg(unix)]`), matching Rust stdlib's
-/// `TcpListener::bind`, because Windows `SO_REUSEADDR` permits port hijacking across active processes.
+/// Security: Uses `SO_EXCLUSIVEADDRUSE` on Windows and `SO_REUSEADDR` only on Unix (`#[cfg(unix)]`),
+/// preventing cross-family `0.0.0.0` vs `[::]` port hijacking and detecting occupied ports reliably.
 pub fn bind_dual_stack_tcp_listener(bind_addr: SocketAddr) -> Result<TcpListener> {
     if bind_addr.ip().is_unspecified()
         && let Ok(sock) = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))
+        && sock.set_only_v6(false).is_ok()
     {
-        let _ = sock.set_only_v6(false);
+        #[cfg(windows)]
+        set_windows_exclusive_addr_use(&sock)
+            .context("failed setting SO_EXCLUSIVEADDRUSE on dual-stack socket")?;
         #[cfg(unix)]
         let _ = sock.set_reuse_address(true);
-        let _ = sock.set_nonblocking(true);
+        sock.set_nonblocking(true)?;
         let v6_wild = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bind_addr.port());
-        if sock.bind(&v6_wild.into()).is_ok() && sock.listen(128).is_ok() {
-            let std_listener: std::net::TcpListener = sock.into();
-            if let Ok(tokio_listener) = TcpListener::from_std(std_listener) {
-                return Ok(tokio_listener);
+        match sock.bind(&v6_wild.into()) {
+            Ok(()) => {
+                sock.listen(128).with_context(|| {
+                    format!("failed listening on dual-stack port {}", bind_addr.port())
+                })?;
+                let std_listener: std::net::TcpListener = sock.into();
+                return TcpListener::from_std(std_listener)
+                    .context("failed converting dual-stack TcpListener to Tokio");
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Err(err).with_context(|| {
+                    format!("TCP port {} is already in use", bind_addr.port())
+                });
+            }
+            Err(_) => {
+                // IPv6 or dual-stack unsupported on this machine; fall back to IPv4 below
             }
         }
     }
@@ -54,6 +112,9 @@ pub fn bind_dual_stack_tcp_listener(bind_addr: SocketAddr) -> Result<TcpListener
     };
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
         .with_context(|| format!("failed creating TCP socket for {bind_addr}"))?;
+    #[cfg(windows)]
+    set_windows_exclusive_addr_use(&sock)
+        .context("failed setting SO_EXCLUSIVEADDRUSE on TCP socket")?;
     #[cfg(unix)]
     let _ = sock.set_reuse_address(true);
     sock.set_nonblocking(true)?;
@@ -207,13 +268,30 @@ mod tests {
 
     #[tokio::test]
     async fn prevents_duplicate_port_bind_collisions() {
+        // 1. Explicit loopback collision check
         let first =
             bind_dual_stack_tcp_listener(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         let port = first.local_addr().unwrap().port();
         let second = bind_dual_stack_tcp_listener(SocketAddr::from(([127, 0, 0, 1], port)));
         assert!(
             second.is_err(),
-            "second bind to occupied port {port} must fail instead of sharing the port"
+            "second bind to occupied loopback port {port} must fail"
+        );
+
+        // 2. Wildcard dual-stack (`0.0.0.0:port` -> `[::]:port`) collision & cross-family hijack check
+        let wild_first =
+            bind_dual_stack_tcp_listener(SocketAddr::from(([0, 0, 0, 0], 0))).unwrap();
+        let wild_port = wild_first.local_addr().unwrap().port();
+        let wild_second =
+            bind_dual_stack_tcp_listener(SocketAddr::from(([0, 0, 0, 0], wild_port)));
+        assert!(
+            wild_second.is_err(),
+            "second dual-stack wildcard bind on port {wild_port} must fail instead of falling back to IPv4"
+        );
+        let ipv4_steal = std::net::TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], wild_port)));
+        assert!(
+            ipv4_steal.is_err(),
+            "AF_INET 0.0.0.0 bind on port {wild_port} must be blocked by SO_EXCLUSIVEADDRUSE"
         );
     }
 }
