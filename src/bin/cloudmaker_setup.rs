@@ -29,7 +29,10 @@ mod win_setup {
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoUninitialize, IPersistFile,
     };
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::Win32::UI::Shell::{
+        IShellLinkW, SHCNE_ASSOCCHANGED, SHCNE_UPDATEITEM, SHCNF_IDLIST, SHCNF_PATHW,
+        SHChangeNotify, ShellLink,
+    };
     use windows_core::{HSTRING, Interface, PCWSTR};
 
     const APP_NAME: &str = "Cloudmaker";
@@ -41,6 +44,7 @@ mod win_setup {
     /// Gzip-compressed `cloudmaker.exe` injected at build time via `CLOUDMAKER_PAYLOAD_GZ`.
     const PAYLOAD_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cloudmaker_payload.gz"));
     const EMBEDDED_README: &str = include_str!("../../README.md");
+    const EMBEDDED_ICO: &[u8] = include_bytes!("../../assets/cloudmaker.ico");
 
     #[derive(Debug, Clone)]
     struct CliOptions {
@@ -211,6 +215,13 @@ mod win_setup {
         })?;
 
         let _ = fs::write(install_dir.join("README.md"), EMBEDDED_README);
+        let ico_file = install_dir.join("cloudmaker.ico");
+        let icon_source: &Path = if fs::write(&ico_file, EMBEDDED_ICO).is_ok() && ico_file.exists()
+        {
+            &ico_file
+        } else {
+            &target_exe
+        };
 
         // Copy running setup executable as `uninstall.exe`
         let uninstaller_exe = install_dir.join("uninstall.exe");
@@ -229,9 +240,11 @@ mod win_setup {
             create_windows_shortcut(
                 &sm_lnk,
                 &target_exe,
+                icon_source,
                 install_dir,
                 "Cloudmaker — Secure Cloud Compute Vault",
             )?;
+            notify_shell_item_updated(&sm_lnk);
         }
 
         if create_desktop {
@@ -240,17 +253,21 @@ mod win_setup {
                 create_windows_shortcut(
                     &desk_lnk,
                     &target_exe,
+                    icon_source,
                     install_dir,
                     "Cloudmaker — Secure Cloud Compute Vault",
                 )?;
+                notify_shell_item_updated(&desk_lnk);
             }
         }
 
         if write_registry {
             let size_kb = (exe_bytes.len() / 1024) as u32;
-            register_uninstaller(install_dir, &target_exe, &uninstaller_exe, size_kb)?;
+            register_uninstaller(install_dir, icon_source, &uninstaller_exe, size_kb)?;
         }
 
+        notify_shell_item_updated(&target_exe);
+        refresh_windows_icon_cache();
         Ok(target_exe)
     }
 
@@ -291,6 +308,7 @@ mod win_setup {
             })?;
         }
         let _ = fs::remove_file(install_dir.join("README.md"));
+        let _ = fs::remove_file(install_dir.join("cloudmaker.ico"));
 
         let uninstaller_exe = install_dir.join("uninstall.exe");
         let self_exe = std::env::current_exe().ok();
@@ -316,12 +334,32 @@ mod win_setup {
             let _ = fs::remove_dir(install_dir);
         }
 
+        refresh_windows_icon_cache();
         Ok(())
+    }
+
+    fn refresh_windows_icon_cache() {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+    }
+
+    fn notify_shell_item_updated(path: &Path) {
+        let wide = HSTRING::from(path.as_os_str());
+        unsafe {
+            SHChangeNotify(
+                SHCNE_UPDATEITEM,
+                SHCNF_PATHW,
+                Some(wide.as_ptr().cast()),
+                None,
+            );
+        }
     }
 
     fn create_windows_shortcut(
         lnk_path: &Path,
         target_exe: &Path,
+        icon_path: &Path,
         working_dir: &Path,
         description: &str,
     ) -> Result<()> {
@@ -334,6 +372,7 @@ mod win_setup {
                     .context("CoCreateInstance(ShellLink) failed")?;
 
                 let target_w = HSTRING::from(target_exe.as_os_str());
+                let icon_w = HSTRING::from(icon_path.as_os_str());
                 let work_w = HSTRING::from(working_dir.as_os_str());
                 let desc_w = HSTRING::from(description);
                 let lnk_w = HSTRING::from(lnk_path.as_os_str());
@@ -341,7 +380,7 @@ mod win_setup {
                 link.SetPath(PCWSTR(target_w.as_ptr()))?;
                 link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()))?;
                 link.SetDescription(PCWSTR(desc_w.as_ptr()))?;
-                link.SetIconLocation(PCWSTR(target_w.as_ptr()), 0)?;
+                link.SetIconLocation(PCWSTR(icon_w.as_ptr()), 0)?;
 
                 let persist: IPersistFile = link.cast()?;
                 persist.Save(PCWSTR(lnk_w.as_ptr()), TRUE)?;
@@ -357,13 +396,13 @@ mod win_setup {
 
     fn register_uninstaller(
         install_dir: &Path,
-        target_exe: &Path,
+        icon_path: &Path,
         uninstaller_exe: &Path,
         size_kb: u32,
     ) -> Result<()> {
         let uninstall_cmd = format!("\"{}\" --uninstall", uninstaller_exe.display());
         let quiet_cmd = format!("\"{}\" --uninstall --quiet", uninstaller_exe.display());
-        let icon_spec = format!("{},0", target_exe.display());
+        let icon_spec = format!("{},0", icon_path.display());
         let dir_str = install_dir.to_string_lossy().into_owned();
 
         let str_values = [

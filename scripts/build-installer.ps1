@@ -7,8 +7,12 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 
 try {
-    # Auto-locate MSVC & Windows 10/11 SDK if link.exe is not already on PATH
-    if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
+    # Auto-locate MSVC & Windows 10/11 SDK if MSVC link.exe or Windows SDK rc.exe is not on PATH
+    # (Ignore Git for Windows's /usr/bin/link.exe on GitHub Actions runners)
+    $existingLink = Get-Command link.exe -ErrorAction SilentlyContinue
+    $hasMsvcLink = $existingLink -and ($existingLink.Source -like "*\VC\Tools\MSVC\*")
+    $hasSdkRc = [bool](Get-Command rc.exe -ErrorAction SilentlyContinue)
+    if ((-not $hasMsvcLink) -or (-not $hasSdkRc)) {
         $vsRoots = @(
             "C:\Program Files\Microsoft Visual Studio",
             "C:\Program Files (x86)\Microsoft Visual Studio"
