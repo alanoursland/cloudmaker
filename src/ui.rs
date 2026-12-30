@@ -5,15 +5,28 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::{Local, TimeZone};
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Color32, CornerRadius, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2,
+};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
+use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use crate::EMBEDDED_PYTHON_CLIENT;
-use crate::crypto::StoredIdentity;
-use crate::server::{ServerEvent, ServerHandle, start_mtls_server};
+use crate::client_mode::{
+    ClientEvent, ClientSessionHandle, request_local_pairing, start_client_session,
+};
+use crate::crypto::{ConnectionKeyFile, StoredIdentity};
+use crate::local_net::{
+    DiscoveredServer, LocalDiscoveryHostHandle, PendingPairRequest, default_machine_name,
+    scan_local_servers, start_local_discovery_host,
+};
+use crate::server::{PeerPermissions, ServerEvent, ServerHandle, start_mtls_server};
+use crate::updater::{
+    CURRENT_VERSION, RELEASES_PAGE_URL, ReleaseUpdateInfo, UpdateCheckOutcome, check_for_updates,
+};
 use crate::upnp::{UpnpLease, detect_lan_ip, map_upnp_port, unmap_upnp_port};
 use crate::vault::{FileEntry, Vault};
 use crate::win_drag::{
@@ -39,6 +52,8 @@ const ACCENT_AMBER: Color32 = Color32::from_rgb(232, 168, 90);
 const ACCENT_COPPER: Color32 = Color32::from_rgb(217, 145, 72);
 const ACCENT_GOLD: Color32 = Color32::from_rgb(240, 202, 125);
 const ACCENT_RED: Color32 = Color32::from_rgb(198, 98, 86);
+const ACCENT_UPDATE_CYAN: Color32 = Color32::from_rgb(84, 192, 235);
+const ACCENT_CHECK_FAILED: Color32 = Color32::from_rgb(214, 108, 122);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -48,10 +63,24 @@ pub struct AppConfig {
     pub vault_dir: PathBuf,
     #[serde(default = "default_max_out_gb")]
     pub max_out_gb: u64,
+    #[serde(default = "default_machine_name")]
+    pub machine_name: String,
+    #[serde(default = "default_true")]
+    pub local_allow_download: bool,
+    #[serde(default = "default_true")]
+    pub local_allow_upload: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_automatically: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
 }
 
 fn default_max_out_gb() -> u64 {
     50
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -72,16 +101,21 @@ impl Default for AppConfig {
             enable_upnp: false,
             vault_dir,
             max_out_gb: default_max_out_gb(),
+            machine_name: default_machine_name(),
+            local_allow_download: true,
+            local_allow_upload: true,
+            check_updates_automatically: true,
+            skipped_update_version: None,
         }
     }
 }
 
 impl AppConfig {
     fn is_portable_mode() -> bool {
-        if let Ok(cwd) = std::env::current_dir() {
-            if cwd.join("portable.txt").exists() || cwd.join("cloudmaker_config.json").exists() {
-                return true;
-            }
+        if let Ok(cwd) = std::env::current_dir()
+            && (cwd.join("portable.txt").exists() || cwd.join("cloudmaker_config.json").exists())
+        {
+            return true;
         }
         false
     }
@@ -97,10 +131,10 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str::<Self>(&raw) {
-                return cfg;
-            }
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(cfg) = serde_json::from_str::<Self>(&raw)
+        {
+            return cfg;
         }
         Self::default()
     }
@@ -144,6 +178,30 @@ enum ConsoleTab {
     ConnectionLog,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityUpdateAlert {
+    None,
+    UpdateAvailable,
+    CheckFailed,
+}
+
+struct CompletedUpdateCheck {
+    is_manual: bool,
+    result: Result<UpdateCheckOutcome, String>,
+}
+
+struct ApprovalPromptItem {
+    req: PendingPairRequest,
+    allow_download: bool,
+    allow_upload: bool,
+}
+
+struct PendingOutgoingPair {
+    target_label: String,
+    verification_code: Option<String>,
+    abort_handle: AbortHandle,
+}
+
 pub struct CloudmakerApp {
     rt: TokioHandle,
     config: AppConfig,
@@ -156,14 +214,34 @@ pub struct CloudmakerApp {
     events_tx: mpsc::UnboundedSender<ServerEvent>,
     events_rx: mpsc::UnboundedReceiver<ServerEvent>,
 
+    // Local Discovery, Pairing & GUI-to-GUI Client Mode
+    local_panel_open: bool,
+    local_host_handle: Option<LocalDiscoveryHostHandle>,
+    pair_req_tx: mpsc::UnboundedSender<PendingPairRequest>,
+    pair_req_rx: mpsc::UnboundedReceiver<PendingPairRequest>,
+    approval_queue: VecDeque<ApprovalPromptItem>,
+
+    scan_results: Vec<DiscoveredServer>,
+    scanning: bool,
+    scan_tx: mpsc::UnboundedSender<Result<Vec<DiscoveredServer>, String>>,
+    scan_rx: mpsc::UnboundedReceiver<Result<Vec<DiscoveredServer>, String>>,
+    manual_peer_addr: String,
+
+    outgoing_pair: Option<PendingOutgoingPair>,
+    pair_done_tx: mpsc::UnboundedSender<Result<ClientSessionHandle, String>>,
+    pair_done_rx: mpsc::UnboundedReceiver<Result<ClientSessionHandle, String>>,
+    client_session: Option<ClientSessionHandle>,
+    client_events_tx: mpsc::UnboundedSender<ClientEvent>,
+    client_events_rx: mpsc::UnboundedReceiver<ClientEvent>,
+
     in_files: Vec<FileEntry>,
     out_files: Vec<FileEntry>,
     pull_counts: HashMap<String, u32>,
+    sent_counts: HashMap<String, u32>,
     active_uploads: HashMap<Uuid, ActiveUpload>,
     last_worker: Option<ConnectedWorker>,
     last_saved: Option<LastSavedInfo>,
 
-    /// Recent activity buckets (6 bars, 0.0..=1.0) + timestamps of recent log lines for rate display
     activity_bars: [f32; 6],
     last_activity_bump: Instant,
     recent_log_timestamps: VecDeque<Instant>,
@@ -177,6 +255,15 @@ pub struct CloudmakerApp {
     auto_scroll: bool,
     status_banner: Option<(String, bool)>,
     last_refresh: Instant,
+
+    // Software Update Checker state
+    checking_updates: bool,
+    update_dialog_open: bool,
+    activity_update_alert: ActivityUpdateAlert,
+    available_update: Option<ReleaseUpdateInfo>,
+    last_update_status_msg: Option<(String, bool)>,
+    update_tx: mpsc::UnboundedSender<CompletedUpdateCheck>,
+    update_rx: mpsc::UnboundedReceiver<CompletedUpdateCheck>,
 }
 
 impl CloudmakerApp {
@@ -190,6 +277,21 @@ impl CloudmakerApp {
         let identity = StoredIdentity::load_or_generate(&identity_path, &config.external_host)?;
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (pair_req_tx, pair_req_rx) = mpsc::unbounded_channel();
+        let (scan_tx, scan_rx) = mpsc::unbounded_channel();
+        let (pair_done_tx, pair_done_rx) = mpsc::unbounded_channel();
+        let (client_events_tx, client_events_rx) = mpsc::unbounded_channel();
+        let (update_tx, update_rx) = mpsc::unbounded_channel();
+
+        let default_manual = format!(
+            "{}:{}",
+            detect_lan_ip()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "192.168.1.10".to_string()),
+            config.port
+        );
+
+        let auto_check_on_launch = config.check_updates_automatically;
 
         let mut app = Self {
             rt,
@@ -201,9 +303,26 @@ impl CloudmakerApp {
             upnp_lease: None,
             events_tx,
             events_rx,
+            local_panel_open: false,
+            local_host_handle: None,
+            pair_req_tx,
+            pair_req_rx,
+            approval_queue: VecDeque::new(),
+            scan_results: Vec::new(),
+            scanning: false,
+            scan_tx,
+            scan_rx,
+            manual_peer_addr: default_manual,
+            outgoing_pair: None,
+            pair_done_tx,
+            pair_done_rx,
+            client_session: None,
+            client_events_tx,
+            client_events_rx,
             in_files: Vec::new(),
             out_files: Vec::new(),
             pull_counts: HashMap::new(),
+            sent_counts: HashMap::new(),
             active_uploads: HashMap::new(),
             last_worker: None,
             last_saved: None,
@@ -219,6 +338,13 @@ impl CloudmakerApp {
             auto_scroll: true,
             status_banner: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
+            checking_updates: false,
+            update_dialog_open: false,
+            activity_update_alert: ActivityUpdateAlert::None,
+            available_update: None,
+            last_update_status_msg: None,
+            update_tx,
+            update_rx,
         };
         app.push_audit(format!(
             "Vault ready at {} (key: {})",
@@ -227,7 +353,31 @@ impl CloudmakerApp {
         ));
         app.refresh_file_lists();
         let _ = app.write_staging_bundle();
+
+        if auto_check_on_launch {
+            app.trigger_update_check(&cc.egui_ctx, false);
+        }
+
         Ok(app)
+    }
+
+    fn trigger_update_check(&mut self, ctx: &egui::Context, is_manual: bool) {
+        if is_manual {
+            self.update_dialog_open = true;
+            self.last_update_status_msg = None;
+        }
+        if self.checking_updates {
+            return;
+        }
+        self.checking_updates = true;
+        let tx = self.update_tx.clone();
+        let egui_ctx = ctx.clone();
+
+        self.rt.spawn(async move {
+            let result = check_for_updates().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(CompletedUpdateCheck { is_manual, result });
+            egui_ctx.request_repaint();
+        });
     }
 
     fn record_activity(&mut self, intensity: f32) {
@@ -238,7 +388,7 @@ impl CloudmakerApp {
 
     fn decay_activity(&mut self) {
         if self.last_activity_bump.elapsed() >= Duration::from_millis(900) {
-            let baseline = if self.server_handle.is_some() {
+            let baseline = if self.server_handle.is_some() || self.client_session.is_some() {
                 0.24
             } else {
                 0.15
@@ -287,18 +437,28 @@ impl CloudmakerApp {
         self.last_refresh = Instant::now();
     }
 
-    /// Writes `cloudmaker.key` + `cloumalib.py` to a directory (used both for explicit export and drag-out).
+    fn effective_machine_name(&self) -> String {
+        let trimmed = self.config.machine_name.trim();
+        if trimmed.is_empty() {
+            default_machine_name()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     fn export_bundle_to_dir(&mut self, target_dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        if self.identity.bound_host != self.config.external_host.trim() {
-            self.identity = StoredIdentity::generate(&self.config.external_host)?;
+        if self
+            .identity
+            .ensure_network_coverage(&self.config.external_host)?
+        {
             self.identity.save(&self.identity_path)?;
             if let Some(handle) = &self.server_handle {
-                handle.update_identity(&self.identity)?;
+                handle.refresh_server_certificate(&self.identity)?;
             }
             self.push_audit(format!(
-                "Re-issued server certificate for host '{}' (key: {})",
+                "Updated server certificate SANs for host '{}' (key {} preserved)",
                 self.config.external_host.trim(),
-                self.identity.key_id
+                &self.identity.key_id[..8]
             ));
         }
 
@@ -329,16 +489,17 @@ impl CloudmakerApp {
         }
         self.config.save();
 
-        if self.identity.bound_host != self.config.external_host.trim() {
-            match StoredIdentity::generate(&self.config.external_host) {
-                Ok(new_id) => {
-                    let _ = new_id.save(&self.identity_path);
-                    self.identity = new_id;
-                }
-                Err(err) => {
-                    self.set_banner(format!("Certificate error: {err}"), true);
-                    return;
-                }
+        match self
+            .identity
+            .ensure_network_coverage(&self.config.external_host)
+        {
+            Ok(true) => {
+                let _ = self.identity.save(&self.identity_path);
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.set_banner(format!("Certificate error: {err}"), true);
+                return;
             }
         }
 
@@ -347,11 +508,12 @@ impl CloudmakerApp {
                 Ok(lease) => {
                     self.config.external_host = lease.external_ip.to_string();
                     self.config.save();
-                    if self.identity.bound_host != self.config.external_host {
-                        if let Ok(new_id) = StoredIdentity::generate(&self.config.external_host) {
-                            let _ = new_id.save(&self.identity_path);
-                            self.identity = new_id;
-                        }
+                    if self
+                        .identity
+                        .ensure_network_coverage(&self.config.external_host)
+                        .unwrap_or(false)
+                    {
+                        let _ = self.identity.save(&self.identity_path);
                     }
                     self.push_audit(format!(
                         "UPnP mapped WAN {}:{} -> {}",
@@ -413,6 +575,7 @@ impl CloudmakerApp {
     }
 
     fn stop_server(&mut self) {
+        self.stop_local_hosting();
         if let Some(handle) = self.server_handle.take() {
             handle.stop();
             self.push_audit("Stopped server");
@@ -424,6 +587,208 @@ impl CloudmakerApp {
         self.status_banner = Some(("Server stopped.".to_string(), false));
     }
 
+    fn start_local_hosting(&mut self, ctx: &egui::Context) {
+        if self.server_handle.is_none() {
+            self.start_server(ctx);
+        }
+        if self.server_handle.is_none() || self.local_host_handle.is_some() {
+            return;
+        }
+        self.config.save();
+
+        let machine_name = self.effective_machine_name();
+        let banner_name = machine_name.clone();
+        let main_port = self.config.port;
+        let perms = PeerPermissions {
+            allow_download: self.config.local_allow_download,
+            allow_upload: self.config.local_allow_upload,
+        };
+        let id_clone = self.identity.clone();
+        let approval_tx = self.pair_req_tx.clone();
+        let egui_ctx = ctx.clone();
+        let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            egui_ctx.request_repaint();
+        });
+
+        let res = self.rt.block_on(async move {
+            start_local_discovery_host(
+                machine_name,
+                main_port,
+                perms,
+                &id_clone,
+                approval_tx,
+                Some(repaint_cb),
+            )
+            .await
+        });
+
+        match res {
+            Ok(h) => {
+                let pport = h.pairing_port;
+                self.local_host_handle = Some(h);
+                self.set_banner(
+                    format!(
+                        "Hosting on local network as '{}' (port :{}, pairing :{}).",
+                        banner_name, self.config.port, pport
+                    ),
+                    false,
+                );
+            }
+            Err(err) => {
+                self.set_banner(format!("Failed starting local discovery: {err}"), true);
+            }
+        }
+    }
+
+    fn stop_local_hosting(&mut self) {
+        if let Some(h) = self.local_host_handle.take() {
+            h.stop();
+            self.approval_queue.clear();
+            self.push_audit("Stopped local network discovery & pairing");
+        }
+    }
+
+    fn trigger_lan_scan(&mut self, ctx: &egui::Context) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        self.scan_results.clear();
+        let tx = self.scan_tx.clone();
+        let egui_ctx = ctx.clone();
+        let own_key_id = self.identity.key_id.clone();
+        let own_hosting = self.local_host_handle.is_some();
+        let own_port = self.config.port;
+
+        self.rt.spawn(async move {
+            let res = scan_local_servers(Duration::from_millis(750))
+                .await
+                .map(|list| {
+                    list.into_iter()
+                        .filter(|s| !(own_hosting && s.server_id == own_key_id && s.port == own_port))
+                        .collect()
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(res);
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn begin_pair_and_connect(
+        &mut self,
+        ctx: &egui::Context,
+        host: String,
+        pairing_port: u16,
+        known_server_ca_pem: Option<String>,
+        known_remote_name: Option<String>,
+    ) {
+        if let Some(old) = self.outgoing_pair.take() {
+            old.abort_handle.abort();
+        }
+        if let Some(existing) = self.client_session.take() {
+            existing.disconnect();
+        }
+
+        let label = known_remote_name
+            .clone()
+            .unwrap_or_else(|| format!("{host}:{pairing_port}"));
+        let my_name = self.effective_machine_name();
+        let events_tx = self.client_events_tx.clone();
+        let done_tx = self.pair_done_tx.clone();
+        let vault = self.vault.clone();
+        let egui_ctx = ctx.clone();
+        let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            egui_ctx.request_repaint();
+        });
+        let egui_done = ctx.clone();
+
+        let join = self.rt.spawn(async move {
+            let pair_res = request_local_pairing(
+                &host,
+                pairing_port,
+                &my_name,
+                known_server_ca_pem,
+                known_remote_name,
+                events_tx.clone(),
+                Some(repaint_cb.clone()),
+            )
+            .await;
+
+            let session_res = match pair_res {
+                Ok(approved) => {
+                    start_client_session(
+                        approved.key_file,
+                        approved.remote_name,
+                        my_name,
+                        approved.permissions,
+                        vault,
+                        events_tx,
+                        Some(repaint_cb),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = done_tx.send(session_res);
+            egui_done.request_repaint();
+        });
+
+        self.outgoing_pair = Some(PendingOutgoingPair {
+            target_label: label,
+            verification_code: None,
+            abort_handle: join.abort_handle(),
+        });
+    }
+
+    fn connect_with_key_file(&mut self, ctx: &egui::Context, key_path: &Path) {
+        let raw = match std::fs::read_to_string(key_path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_banner(format!("Could not read key file: {e}"), true);
+                return;
+            }
+        };
+        let key_file: ConnectionKeyFile = match serde_json::from_str(&raw) {
+            Ok(k) => k,
+            Err(e) => {
+                self.set_banner(format!("Invalid cloudmaker.key format: {e}"), true);
+                return;
+            }
+        };
+
+        if let Some(existing) = self.client_session.take() {
+            existing.disconnect();
+        }
+
+        let remote_label = format!("{}:{}", key_file.host, key_file.port);
+        let my_name = self.effective_machine_name();
+        let vault = self.vault.clone();
+        let events_tx = self.client_events_tx.clone();
+        let done_tx = self.pair_done_tx.clone();
+        let egui_ctx = ctx.clone();
+        let repaint_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            egui_ctx.request_repaint();
+        });
+        let egui_done = ctx.clone();
+
+        self.rt.spawn(async move {
+            let res = start_client_session(
+                key_file,
+                remote_label,
+                my_name,
+                PeerPermissions::default(),
+                vault,
+                events_tx,
+                Some(repaint_cb),
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = done_tx.send(res);
+            egui_done.request_repaint();
+        });
+    }
+
     fn rotate_key(&mut self) {
         match StoredIdentity::generate(&self.config.external_host) {
             Ok(fresh) => {
@@ -431,17 +796,17 @@ impl CloudmakerApp {
                     self.set_banner(format!("Failed saving rotated key: {err}"), true);
                     return;
                 }
-                if let Some(handle) = &self.server_handle {
-                    if let Err(err) = handle.update_identity(&fresh) {
-                        self.set_banner(format!("Failed updating live TLS key: {err}"), true);
-                        return;
-                    }
+                if let Some(handle) = &self.server_handle
+                    && let Err(err) = handle.update_identity(&fresh)
+                {
+                    self.set_banner(format!("Failed updating live TLS key: {err}"), true);
+                    return;
                 }
                 self.identity = fresh;
                 let _ = self.write_staging_bundle();
                 self.set_banner(
                     format!(
-                        "Rotated key (new ID: {}). Previous cloudmaker.key files are revoked.",
+                        "Rotated key (new ID: {}). Previous keys and local sessions are revoked.",
                         &self.identity.key_id[..8]
                     ),
                     false,
@@ -456,6 +821,9 @@ impl CloudmakerApp {
     fn change_vault_dir(&mut self, new_dir: PathBuf) {
         if self.server_handle.is_some() {
             self.stop_server();
+        }
+        if let Some(sess) = self.client_session.take() {
+            sess.disconnect();
         }
         match Vault::open(&new_dir) {
             Ok(new_vault) => {
@@ -473,6 +841,7 @@ impl CloudmakerApp {
                     self.identity = id;
                 }
                 self.pull_counts.clear();
+                self.sent_counts.clear();
                 self.refresh_file_lists();
                 let _ = self.write_staging_bundle();
                 self.set_banner(format!("Vault changed to {}", new_dir.display()), false);
@@ -483,8 +852,10 @@ impl CloudmakerApp {
         }
     }
 
-    fn drain_server_events(&mut self) {
+    fn drain_events(&mut self) {
         let mut should_refresh = false;
+
+        // 1. Server events
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 ServerEvent::Audit(msg) => self.push_audit(msg),
@@ -575,6 +946,172 @@ impl CloudmakerApp {
                 }
             }
         }
+
+        // 2. Incoming local pairing approval requests (prune cancelled/expired & cap queue)
+        self.approval_queue
+            .retain(|item| !item.req.responder.is_closed());
+        while let Ok(req) = self.pair_req_rx.try_recv() {
+            if req.responder.is_closed() {
+                continue;
+            }
+            let allow_download = req.suggested_permissions.allow_download;
+            let allow_upload = req.suggested_permissions.allow_upload;
+            let peer_ip = req.peer_addr.ip();
+            self.approval_queue
+                .retain(|existing| existing.req.peer_addr.ip() != peer_ip);
+            if self.approval_queue.len() >= 8 {
+                let _ = req.responder.send(None);
+                continue;
+            }
+            self.push_audit(format!(
+                "Local connection request from '{}' ({}) · code {}",
+                req.requester_name, req.peer_addr, req.verification_code
+            ));
+            self.approval_queue.push_back(ApprovalPromptItem {
+                req,
+                allow_download,
+                allow_upload,
+            });
+        }
+
+        // 3. LAN scan completion
+        while let Ok(scan_res) = self.scan_rx.try_recv() {
+            self.scanning = false;
+            match scan_res {
+                Ok(list) => {
+                    self.scan_results = list;
+                }
+                Err(err) => self.set_banner(format!("Network scan error: {err}"), true),
+            }
+        }
+
+        // 4. Outgoing pairing / client connection completion
+        while let Ok(done_res) = self.pair_done_rx.try_recv() {
+            self.outgoing_pair = None;
+            match done_res {
+                Ok(handle) => {
+                    let msg = format!(
+                        "Connected to '{}' ({}) — IN/ and OUT/ folders are now linked.",
+                        handle.remote_name, handle.endpoint
+                    );
+                    self.local_panel_open = false;
+                    self.client_session = Some(handle);
+                    self.record_activity(0.8);
+                    self.set_banner(msg, false);
+                }
+                Err(err) => {
+                    self.set_banner(format!("Local connection failed: {err}"), true);
+                }
+            }
+        }
+
+        // 5. Active GUI Client crosswire events
+        while let Ok(cev) = self.client_events_rx.try_recv() {
+            match cev {
+                ClientEvent::Status(msg) => self.set_banner(msg, false),
+                ClientEvent::PairingCodeReady {
+                    remote_name,
+                    verification_code,
+                } => {
+                    if let Some(p) = &mut self.outgoing_pair {
+                        p.target_label = remote_name;
+                        p.verification_code = Some(verification_code);
+                    }
+                }
+                ClientEvent::Connected {
+                    remote_name,
+                    endpoint,
+                    permissions: _,
+                } => {
+                    self.push_audit(format!("Client session active with {remote_name} ({endpoint})"));
+                }
+                ClientEvent::FileSent {
+                    local_path,
+                    receipt,
+                } => {
+                    self.record_activity(0.95);
+                    *self.sent_counts.entry(local_path.clone()).or_insert(0) += 1;
+                    self.set_banner(
+                        format!(
+                            "Sent in/{local_path} -> remote out/{} (v{})",
+                            receipt.stored_path, receipt.version
+                        ),
+                        false,
+                    );
+                }
+                ClientEvent::FileReceived { receipt } => {
+                    self.record_activity(1.0);
+                    self.last_saved = Some(LastSavedInfo {
+                        stored_path: receipt.stored_path.clone(),
+                        version: receipt.version,
+                        saved_at: Instant::now(),
+                    });
+                    self.set_banner(
+                        format!(
+                            "Downloaded into out/{} (v{}, {})",
+                            receipt.stored_path,
+                            receipt.version,
+                            format_bytes(receipt.size)
+                        ),
+                        false,
+                    );
+                    should_refresh = true;
+                }
+                ClientEvent::Error(err) => {
+                    self.set_banner(err, true);
+                }
+                ClientEvent::Disconnected(msg) => {
+                    self.client_session = None;
+                    self.set_banner(msg, false);
+                }
+            }
+        }
+
+        // 6. Completed GitHub release update checks
+        while let Ok(done) = self.update_rx.try_recv() {
+            self.checking_updates = false;
+            match done.result {
+                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                    let is_skipped = !done.is_manual
+                        && self
+                            .config
+                            .skipped_update_version
+                            .as_deref()
+                            .is_some_and(|s| s == info.version);
+                    self.available_update = Some(info.clone());
+                    self.activity_update_alert = ActivityUpdateAlert::UpdateAvailable;
+                    self.last_update_status_msg = None;
+                    self.push_audit(format!("Update available on GitHub: v{}", info.version));
+                    if !is_skipped {
+                        self.update_dialog_open = true;
+                    }
+                }
+                Ok(UpdateCheckOutcome::UpToDate {
+                    current_version,
+                    note,
+                }) => {
+                    self.available_update = None;
+                    if self.activity_update_alert == ActivityUpdateAlert::CheckFailed {
+                        self.activity_update_alert = ActivityUpdateAlert::None;
+                    }
+                    let msg = match note {
+                        Some(n) => format!("Cloudmaker v{current_version} is up to date ({n})"),
+                        None => format!("Cloudmaker v{current_version} is up to date."),
+                    };
+                    self.last_update_status_msg = Some((msg, false));
+                }
+                Err(err) => {
+                    self.activity_update_alert = ActivityUpdateAlert::CheckFailed;
+                    self.push_audit(format!("Update check failed: {err}"));
+                    if done.is_manual {
+                        self.last_update_status_msg =
+                            Some((format!("Could not check for updates: {err}"), true));
+                        self.update_dialog_open = true;
+                    }
+                }
+            }
+        }
+
         self.decay_activity();
         if should_refresh || self.last_refresh.elapsed() >= Duration::from_secs(3) {
             self.refresh_file_lists();
@@ -602,31 +1139,48 @@ impl CloudmakerApp {
         }
         if total_staged > 0 {
             self.refresh_file_lists();
-            self.set_banner(format!("Added {total_staged} file(s) to IN/."), false);
+            if let Some(sess) = &self.client_session {
+                sess.sync_now();
+                self.set_banner(
+                    format!(
+                        "Added {total_staged} file(s) to IN/ — sending to {}...",
+                        sess.remote_name
+                    ),
+                    false,
+                );
+            } else {
+                self.set_banner(format!("Added {total_staged} file(s) to IN/."), false);
+            }
         }
     }
 }
 
 impl Drop for CloudmakerApp {
     fn drop(&mut self) {
+        if let Some(sess) = self.client_session.take() {
+            sess.disconnect();
+        }
         self.stop_server();
     }
 }
 
 impl eframe::App for CloudmakerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.drain_server_events();
+        self.drain_events();
         self.handle_os_file_drops(ctx);
 
-        // Keep relative "Xs ago" timers & activity decay smooth while running
-        if self.server_handle.is_some() || !self.active_uploads.is_empty() {
+        if self.server_handle.is_some()
+            || self.client_session.is_some()
+            || self.outgoing_pair.is_some()
+            || !self.active_uploads.is_empty()
+        {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
         let hovering_external_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         // =====================================================================
-        // Top Hero Status Strip + Action Pills + Collapsible Settings
+        // Top Hero Status Strip + Approval Prompts + Action Pills + Drawers
         // =====================================================================
         egui::TopBottomPanel::top("top_overview")
             .frame(
@@ -644,6 +1198,7 @@ impl eframe::App for CloudmakerApp {
                 ui.columns(4, |cols| {
                     // Card 1: Server
                     let is_running = self.server_handle.is_some();
+                    let is_local_hosting = self.local_host_handle.is_some();
                     let server_card = hero_card_frame().show(&mut cols[0], |ui| {
                         ui.label(
                             RichText::new("SERVER")
@@ -652,7 +1207,14 @@ impl eframe::App for CloudmakerApp {
                                 .color(TEXT_MUTED),
                         );
                         ui.add_space(3.0);
-                        if is_running {
+                        if is_running && is_local_hosting {
+                            ui.label(
+                                RichText::new(format!("● Local Host :{}", self.config.port))
+                                    .size(14.5)
+                                    .strong()
+                                    .color(ACCENT_GREEN),
+                            );
+                        } else if is_running {
                             ui.label(
                                 RichText::new(format!("● Running :{}", self.config.port))
                                     .size(15.0)
@@ -682,7 +1244,7 @@ impl eframe::App for CloudmakerApp {
                         "Click to start server"
                     });
 
-                    // Card 2: Connected Machine
+                    // Card 2: Connected Machine (Client Peer OR Server Worker)
                     let worker_card = hero_card_frame().show(&mut cols[1], |ui| {
                         ui.label(
                             RichText::new("CONNECTED MACHINE")
@@ -691,14 +1253,26 @@ impl eframe::App for CloudmakerApp {
                                 .color(TEXT_MUTED),
                         );
                         ui.add_space(3.0);
-                        if let Some(w) = &self.last_worker {
-                            let short_gpu = w
-                                .gpu
-                                .strip_prefix("NVIDIA ")
-                                .unwrap_or(&w.gpu);
+                        if let Some(sess) = &self.client_session {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("{short_gpu} ({})", w.host))
+                                    RichText::new(format!("⇄ {}", sess.remote_name))
+                                        .size(14.5)
+                                        .strong()
+                                        .color(ACCENT_AMBER),
+                                )
+                                .truncate(),
+                            );
+                        } else if let Some(w) = &self.last_worker {
+                            let short_gpu = w.gpu.strip_prefix("NVIDIA ").unwrap_or(&w.gpu);
+                            let label = if short_gpu == "Cloudmaker Desktop" {
+                                format!("{} (Local)", w.host)
+                            } else {
+                                format!("{short_gpu} ({})", w.host)
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label)
                                         .size(14.5)
                                         .strong()
                                         .color(ACCENT_AMBER),
@@ -714,9 +1288,14 @@ impl eframe::App for CloudmakerApp {
                             );
                         }
                     });
-                    if let Some(w) = &self.last_worker {
+                    if let Some(sess) = &self.client_session {
                         worker_card.response.on_hover_text(format!(
-                            "Host: {}\nGPU: {}\nPeer: {}\nLast seen: {}",
+                            "Connected as client to {} ({})",
+                            sess.remote_name, sess.endpoint
+                        ));
+                    } else if let Some(w) = &self.last_worker {
+                        worker_card.response.on_hover_text(format!(
+                            "Host: {}\nDevice: {}\nPeer: {}\nLast seen: {}",
                             w.host,
                             w.gpu,
                             w.peer,
@@ -735,7 +1314,11 @@ impl eframe::App for CloudmakerApp {
                         ui.add_space(3.0);
                         if let Some(s) = &self.last_saved {
                             let label = if s.version > 1 {
-                                format!("{} · v{}", format_elapsed(s.saved_at.elapsed()), s.version)
+                                format!(
+                                    "{} · v{}",
+                                    format_elapsed(s.saved_at.elapsed()),
+                                    s.version
+                                )
                             } else {
                                 format_elapsed(s.saved_at.elapsed())
                             };
@@ -748,10 +1331,8 @@ impl eframe::App for CloudmakerApp {
                                 )
                                 .truncate(),
                             );
-                        } else if let Some(latest) = self
-                            .out_files
-                            .iter()
-                            .max_by_key(|e| e.mtime_ms)
+                        } else if let Some(latest) =
+                            self.out_files.iter().max_by_key(|e| e.mtime_ms)
                         {
                             let file_name = Path::new(&latest.path)
                                 .file_name()
@@ -781,36 +1362,295 @@ impl eframe::App for CloudmakerApp {
                             .on_hover_text(format!("Latest saved file: out/{}", s.stored_path));
                     }
 
-                    // Card 4: Activity + TLS 1.3 Bars
-                    hero_card_frame().show(&mut cols[3], |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("ACTIVITY")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(TEXT_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new("TLS 1.3")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(TEXT_MUTED),
-                                    );
-                                },
+                    // Card 4: Activity + TLS 1.3 Bars (also reflects Update Available / Update Check Failed color)
+                    let activity_stroke = match self.activity_update_alert {
+                        ActivityUpdateAlert::None => Stroke::new(1.0, STROKE_SUBTLE),
+                        ActivityUpdateAlert::UpdateAvailable => {
+                            Stroke::new(1.5, ACCENT_UPDATE_CYAN)
+                        }
+                        ActivityUpdateAlert::CheckFailed => Stroke::new(1.5, ACCENT_CHECK_FAILED),
+                    };
+                    let (act_title, act_title_color, right_tag, right_color) =
+                        match self.activity_update_alert {
+                            ActivityUpdateAlert::None => {
+                                ("ACTIVITY", TEXT_MUTED, "TLS 1.3".to_string(), TEXT_MUTED)
+                            }
+                            ActivityUpdateAlert::UpdateAvailable => {
+                                let tag = self
+                                    .available_update
+                                    .as_ref()
+                                    .map(|u| format!("v{} ↑", u.version))
+                                    .unwrap_or_else(|| "UPDATE".to_string());
+                                ("ACTIVITY", ACCENT_UPDATE_CYAN, tag, ACCENT_UPDATE_CYAN)
+                            }
+                            ActivityUpdateAlert::CheckFailed => (
+                                "ACTIVITY",
+                                ACCENT_CHECK_FAILED,
+                                "CHECK ERR".to_string(),
+                                ACCENT_CHECK_FAILED,
+                            ),
+                        };
+
+                    let activity_card = hero_card_frame()
+                        .stroke(activity_stroke)
+                        .show(&mut cols[3], |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(act_title)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(act_title_color),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(right_tag)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(right_color),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            draw_activity_bars(
+                                ui,
+                                &self.activity_bars,
+                                self.server_handle.is_some() || self.client_session.is_some(),
+                                !self.active_uploads.is_empty(),
+                                self.activity_update_alert,
                             );
                         });
-                        ui.add_space(4.0);
-                        draw_activity_bars(
-                            ui,
-                            &self.activity_bars,
-                            self.server_handle.is_some(),
-                            !self.active_uploads.is_empty(),
-                        );
-                    });
+                    let act_click = activity_card.response.interact(Sense::click());
+                    let prev_alert = self.activity_update_alert;
+                    if act_click.clicked() {
+                        self.activity_update_alert = ActivityUpdateAlert::None;
+                        if self.available_update.is_some() {
+                            self.update_dialog_open = true;
+                        }
+                    }
+                    match prev_alert {
+                        ActivityUpdateAlert::UpdateAvailable => {
+                            act_click.on_hover_text(
+                                "A new Cloudmaker update is available — click to view upgrade details",
+                            );
+                        }
+                        ActivityUpdateAlert::CheckFailed => {
+                            act_click.on_hover_text(
+                                "Automatic update check failed — click to clear alert",
+                            );
+                        }
+                        ActivityUpdateAlert::None if self.available_update.is_some() => {
+                            act_click.on_hover_text("Update available — click to open upgrade dialog");
+                        }
+                        ActivityUpdateAlert::None => {}
+                    }
                 });
+
+                // -------------------------------------------------------------
+                // Incoming Connection Permission Prompt (Person One Approval)
+                // -------------------------------------------------------------
+                let mut approval_decision: Option<bool> = None;
+                if let Some(item) = self.approval_queue.front_mut() {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(28, 25, 19))
+                        .corner_radius(CornerRadius::same(11))
+                        .stroke(Stroke::new(1.5, ACCENT_AMBER))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Allow connection from \"{}\" ({})?",
+                                        item.req.requester_name,
+                                        item.req.peer_addr.ip()
+                                    ))
+                                    .size(13.5)
+                                    .strong()
+                                    .color(ACCENT_GOLD),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Verification code: {}",
+                                        item.req.verification_code
+                                    ))
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(TEXT_PRIMARY),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut item.allow_download,
+                                    "Allow Downloads (read my IN/ folder)",
+                                );
+                                ui.add_space(10.0);
+                                ui.checkbox(
+                                    &mut item.allow_upload,
+                                    "Allow Uploads (save to my OUT/ folder)",
+                                );
+                                ui.add_space(14.0);
+                                if ui
+                                    .add(pill_button("✓ Allow", ACCENT_GREEN, INK_DARK))
+                                    .clicked()
+                                {
+                                    approval_decision = Some(true);
+                                }
+                                if ui
+                                    .add(pill_button("✕ Deny", ACCENT_RED, Color32::WHITE))
+                                    .clicked()
+                                {
+                                    approval_decision = Some(false);
+                                }
+                            });
+                        });
+                }
+                if let Some(approved) = approval_decision
+                    && let Some(item) = self.approval_queue.pop_front()
+                {
+                    if item.req.responder.is_closed() {
+                        self.set_banner(
+                            format!(
+                                "Connection request from '{}' expired or was cancelled.",
+                                item.req.requester_name
+                            ),
+                            true,
+                        );
+                    } else if approved {
+                        let perms = PeerPermissions {
+                            allow_download: item.allow_download,
+                            allow_upload: item.allow_upload,
+                        };
+                        if let Some(srv) = &self.server_handle {
+                            match srv.approve_local_peer(
+                                item.req.requester_name.clone(),
+                                item.req.client_ca_cert_pem,
+                                &item.req.client_leaf_cert_pem,
+                                perms,
+                            ) {
+                                Ok(()) => {
+                                    let _ = item.req.responder.send(Some(perms));
+                                    self.set_banner(
+                                        format!(
+                                            "Allowed connection from '{}'.",
+                                            item.req.requester_name
+                                        ),
+                                        false,
+                                    );
+                                }
+                                Err(err) => {
+                                    let _ = item.req.responder.send(None);
+                                    self.set_banner(
+                                        format!("Failed approving peer certificate: {err}"),
+                                        true,
+                                    );
+                                }
+                            }
+                        } else {
+                            let _ = item.req.responder.send(None);
+                        }
+                    } else {
+                        let _ = item.req.responder.send(None);
+                        self.set_banner(
+                            format!(
+                                "Declined connection request from '{}'.",
+                                item.req.requester_name
+                            ),
+                            false,
+                        );
+                    }
+                }
+
+                // -------------------------------------------------------------
+                // Active Client Crosswire Bar (when connected to another machine)
+                // -------------------------------------------------------------
+                let mut client_action: Option<&'static str> = None;
+                if let Some(sess) = &self.client_session {
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(18, 28, 36))
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0, ACCENT_BLUE))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let mode_desc = match (
+                                    sess.permissions.allow_download,
+                                    sess.permissions.allow_upload,
+                                ) {
+                                    (true, true) => "Downloads + Uploads enabled",
+                                    (true, false) => "Downloads only",
+                                    (false, true) => "Uploads only",
+                                    (false, false) => "No transfer permissions",
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "⇄ Connected to {} ({}) · {}",
+                                        sess.remote_name, sess.endpoint, mode_desc
+                                    ))
+                                    .strong()
+                                    .color(ACCENT_BLUE_BRIGHT),
+                                );
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(pill_button(
+                                                "■ Disconnect",
+                                                ACCENT_RED,
+                                                Color32::WHITE,
+                                            ))
+                                            .clicked()
+                                        {
+                                            client_action = Some("disconnect");
+                                        }
+                                        if sess.permissions.allow_upload
+                                            && ui
+                                                .add(pill_button(
+                                                    "↑ Send All IN/",
+                                                    BG_PILL,
+                                                    ACCENT_GOLD,
+                                                ))
+                                                .on_hover_text(
+                                                    "Upload all files currently in your IN/ folder to the remote machine's OUT/ folder",
+                                                )
+                                                .clicked()
+                                        {
+                                            client_action = Some("send_all");
+                                        }
+                                        if ui
+                                            .add(pill_button("↻ Sync Now", BG_PILL, TEXT_PRIMARY))
+                                            .clicked()
+                                        {
+                                            client_action = Some("sync");
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                }
+                match client_action {
+                    Some("disconnect") => {
+                        if let Some(sess) = self.client_session.take() {
+                            sess.disconnect();
+                        }
+                    }
+                    Some("send_all") => {
+                        if let Some(sess) = &self.client_session {
+                            sess.send_all_in();
+                        }
+                    }
+                    Some("sync") => {
+                        if let Some(sess) = &self.client_session {
+                            sess.sync_now();
+                        }
+                    }
+                    _ => {}
+                }
 
                 ui.add_space(10.0);
 
@@ -831,6 +1671,28 @@ impl eframe::App for CloudmakerApp {
                         }
                     }
 
+                    let local_fg = if self.local_panel_open
+                        || self.local_host_handle.is_some()
+                        || self.client_session.is_some()
+                    {
+                        ACCENT_GOLD
+                    } else {
+                        TEXT_PRIMARY
+                    };
+                    if ui
+                        .add(pill_button("⇄ Connect Locally", BG_PILL, local_fg))
+                        .on_hover_text(
+                            "Host or scan for nearby Cloudmaker computers on your local network",
+                        )
+                        .clicked()
+                    {
+                        self.local_panel_open = !self.local_panel_open;
+                        if self.local_panel_open {
+                            self.settings_open = false;
+                            self.trigger_lan_scan(ctx);
+                        }
+                    }
+
                     let drag_chip = ui.add(
                         pill_button("⠿ Drag Key + cloumalib.py", ACCENT_COPPER, INK_DARK)
                             .sense(Sense::click_and_drag()),
@@ -844,37 +1706,14 @@ impl eframe::App for CloudmakerApp {
                             }
                             Err(err) => self.set_banner(format!("Bundle error: {err}"), true),
                         }
-                    } else if drag_chip.clicked() {
-                        if let Ok((key_p, _)) = self.write_staging_bundle() {
-                            reveal_in_explorer(&key_p);
-                        }
+                    } else if drag_chip.clicked()
+                        && let Ok((key_p, _)) = self.write_staging_bundle()
+                    {
+                        reveal_in_explorer(&key_p);
                     }
                     drag_chip.on_hover_text(
                         "Drag directly into Google Colab's Files sidebar (or Desktop) to drop cloudmaker.key and cloumalib.py",
                     );
-
-                    if ui
-                        .add(pill_button("Export Files...", BG_PILL, TEXT_PRIMARY))
-                        .clicked()
-                    {
-                        if let Some(dir) = rfd::FileDialog::new()
-                            .set_title("Export cloudmaker.key and cloumalib.py")
-                            .pick_folder()
-                        {
-                            match self.export_bundle_to_dir(&dir) {
-                                Ok(_) => self.set_banner(
-                                    format!(
-                                        "Exported cloudmaker.key + cloumalib.py to {}",
-                                        dir.display()
-                                    ),
-                                    false,
-                                ),
-                                Err(err) => {
-                                    self.set_banner(format!("Export failed: {err}"), true)
-                                }
-                            }
-                        }
-                    }
 
                     if ui
                         .add(pill_button("Install API Client", BG_PILL, TEXT_PRIMARY))
@@ -908,12 +1747,33 @@ impl eframe::App for CloudmakerApp {
                     }
 
                     if ui
+                        .add(pill_button("Export Files...", BG_PILL, TEXT_PRIMARY))
+                        .clicked()
+                        && let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Export cloudmaker.key and cloumalib.py")
+                            .pick_folder()
+                    {
+                        match self.export_bundle_to_dir(&dir) {
+                            Ok(_) => self.set_banner(
+                                format!(
+                                    "Exported cloudmaker.key + cloumalib.py to {}",
+                                    dir.display()
+                                ),
+                                false,
+                            ),
+                            Err(err) => self.set_banner(format!("Export failed: {err}"), true),
+                        }
+                    }
+
+                    if ui
                         .add(pill_button(
                             &format!("↻ Rotate Key ({})", &self.identity.key_id[..6]),
                             BG_PILL,
                             ACCENT_AMBER,
                         ))
-                        .on_hover_text("Generate new certificates and revoke previous cloudmaker.key files")
+                        .on_hover_text(
+                            "Generate new certificates and revoke previous cloudmaker.key files and local sessions",
+                        )
                         .clicked()
                     {
                         self.rotate_key();
@@ -929,30 +1789,23 @@ impl eframe::App for CloudmakerApp {
                         .clicked()
                     {
                         self.settings_open = !self.settings_open;
+                        if self.settings_open {
+                            self.local_panel_open = false;
+                        }
                     }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let upnp_tag = if self.upnp_lease.is_some() {
-                            " (UPnP)"
-                        } else {
-                            ""
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "{}:{}{} · {}",
-                                self.config.external_host,
-                                self.config.port,
-                                upnp_tag,
-                                self.config.vault_dir.display()
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                        );
-                    });
                 });
 
+                // -------------------------------------------------------------
+                // Connect Locally Panel (Host Locally | Scan & Connect)
+                // -------------------------------------------------------------
+                if self.local_panel_open {
+                    ui.add_space(8.0);
+                    self.render_connect_locally_panel(ctx, ui);
+                }
+
+                // -------------------------------------------------------------
                 // Collapsible Settings Drawer
+                // -------------------------------------------------------------
                 if self.settings_open {
                     ui.add_space(8.0);
                     egui::Frame::new()
@@ -967,7 +1820,7 @@ impl eframe::App for CloudmakerApp {
                                 ui.add_enabled(
                                     !is_running,
                                     egui::TextEdit::singleline(&mut self.config.external_host)
-                                        .desired_width(150.0),
+                                        .desired_width(145.0),
                                 );
 
                                 ui.add_space(8.0);
@@ -1015,21 +1868,22 @@ impl eframe::App for CloudmakerApp {
                                     ))
                                     .color(TEXT_MUTED),
                                 );
-                                if ui.button("Change Folder...").clicked() {
-                                    if let Some(folder) = rfd::FileDialog::new()
+                                if ui.button("Change Folder...").clicked()
+                                    && let Some(folder) = rfd::FileDialog::new()
                                         .set_title("Choose Cloudmaker Vault Folder")
                                         .pick_folder()
-                                    {
-                                        self.change_vault_dir(folder);
-                                    }
+                                {
+                                    self.change_vault_dir(folder);
                                 }
 
-                                if is_running {
-                                    ui.label(
-                                        RichText::new("(Stop server to edit host/port)")
-                                            .size(11.5)
-                                            .color(TEXT_MUTED),
-                                    );
+                                ui.separator();
+                                ui.label(
+                                    RichText::new(format!("v{CURRENT_VERSION}"))
+                                        .monospace()
+                                        .color(TEXT_MUTED),
+                                );
+                                if ui.button("Check for Updates").clicked() {
+                                    self.trigger_update_check(ctx, true);
                                 }
                             });
                         });
@@ -1229,13 +2083,19 @@ impl eframe::App for CloudmakerApp {
                 let avail_h = ui.available_height();
                 ui.columns(2, |cols| {
                     // ---------------------------------------------------------
-                    // LEFT COLUMN: IN · Input Files (Read-Only)
+                    // LEFT COLUMN: IN · Input Files
                     // ---------------------------------------------------------
                     let in_stroke = if hovering_external_files {
                         Stroke::new(2.0, ACCENT_BLUE_BRIGHT)
                     } else {
                         Stroke::new(1.0, STROKE_SUBTLE)
                     };
+                    let in_subtitle = if let Some(sess) = &self.client_session {
+                        format!("Sends to {} OUT/", sess.remote_name)
+                    } else {
+                        "Read-Only".to_string()
+                    };
+
                     let in_frame = egui::Frame::new()
                         .fill(BG_PANEL)
                         .corner_radius(CornerRadius::same(12))
@@ -1265,53 +2125,55 @@ impl eframe::App for CloudmakerApp {
                                         if ui.small_button("Open Folder").clicked() {
                                             reveal_in_explorer(self.vault.in_dir());
                                         }
-                                        if ui.small_button("+ Folder").clicked() {
-                                            if let Some(dir) = rfd::FileDialog::new()
+                                        if ui.small_button("+ Folder").clicked()
+                                            && let Some(dir) = rfd::FileDialog::new()
                                                 .set_title("Add Folder to IN/")
                                                 .pick_folder()
-                                            {
-                                                match self.vault.stage_local_path_to_in(&dir) {
-                                                    Ok(c) => {
-                                                        self.refresh_file_lists();
-                                                        self.set_banner(
-                                                            format!(
-                                                                "Added folder ({} file(s)) to IN/.",
-                                                                c.len()
-                                                            ),
-                                                            false,
-                                                        );
+                                        {
+                                            match self.vault.stage_local_path_to_in(&dir) {
+                                                Ok(c) => {
+                                                    self.refresh_file_lists();
+                                                    if let Some(sess) = &self.client_session {
+                                                        sess.sync_now();
                                                     }
-                                                    Err(err) => self.set_banner(
-                                                        format!("Add error: {err}"),
-                                                        true,
-                                                    ),
-                                                }
-                                            }
-                                        }
-                                        if ui.small_button("+ Files").clicked() {
-                                            if let Some(files) = rfd::FileDialog::new()
-                                                .set_title("Add Files to IN/")
-                                                .pick_files()
-                                            {
-                                                let mut count = 0usize;
-                                                for f in files {
-                                                    if let Ok(c) =
-                                                        self.vault.stage_local_path_to_in(&f)
-                                                    {
-                                                        count += c.len();
-                                                    }
-                                                }
-                                                self.refresh_file_lists();
-                                                if count > 0 {
                                                     self.set_banner(
-                                                        format!("Added {count} file(s) to IN/."),
+                                                        format!(
+                                                            "Added folder ({} file(s)) to IN/.",
+                                                            c.len()
+                                                        ),
                                                         false,
                                                     );
                                                 }
+                                                Err(err) => self
+                                                    .set_banner(format!("Add error: {err}"), true),
+                                            }
+                                        }
+                                        if ui.small_button("+ Files").clicked()
+                                            && let Some(files) = rfd::FileDialog::new()
+                                                .set_title("Add Files to IN/")
+                                                .pick_files()
+                                        {
+                                            let mut count = 0usize;
+                                            for f in files {
+                                                if let Ok(c) =
+                                                    self.vault.stage_local_path_to_in(&f)
+                                                {
+                                                    count += c.len();
+                                                }
+                                            }
+                                            self.refresh_file_lists();
+                                            if count > 0 {
+                                                if let Some(sess) = &self.client_session {
+                                                    sess.sync_now();
+                                                }
+                                                self.set_banner(
+                                                    format!("Added {count} file(s) to IN/."),
+                                                    false,
+                                                );
                                             }
                                         }
                                         ui.label(
-                                            RichText::new("Read-Only")
+                                            RichText::new(in_subtitle)
                                                 .size(11.5)
                                                 .color(TEXT_MUTED),
                                         );
@@ -1348,17 +2210,19 @@ impl eframe::App for CloudmakerApp {
                                         ui.vertical_centered(|ui| {
                                             ui.label(
                                                 RichText::new(
-                                                    "Drop files or folders here for the cloud machine",
+                                                    "Drop files or folders here to share or send",
                                                 )
                                                 .size(13.5)
                                                 .color(TEXT_MUTED),
                                             );
                                             ui.add_space(4.0);
                                             ui.label(
-                                                RichText::new("Download remotely with cm.pull_all()")
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(108, 105, 98)),
+                                                RichText::new(
+                                                    "Pulled remotely with cm.pull_all() or crosswired to a connected peer's OUT/",
+                                                )
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(108, 105, 98)),
                                             );
                                         });
                                     } else {
@@ -1368,7 +2232,14 @@ impl eframe::App for CloudmakerApp {
                                                 .get(&entry.path)
                                                 .copied()
                                                 .unwrap_or(0);
-                                            if let Some(rm) = render_in_file_row(ui, entry, pulls) {
+                                            let sents = self
+                                                .sent_counts
+                                                .get(&entry.path)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            if let Some(rm) =
+                                                render_in_file_row(ui, entry, pulls, sents)
+                                            {
                                                 path_to_remove = Some(rm);
                                             }
                                             ui.add_space(5.0);
@@ -1376,20 +2247,24 @@ impl eframe::App for CloudmakerApp {
                                     }
                                 });
 
-                            if let Some(rm_path) = path_to_remove {
-                                if std::fs::remove_file(&rm_path).is_ok() {
-                                    self.refresh_file_lists();
-                                    self.push_audit(format!(
-                                        "Removed local input file {}",
-                                        rm_path.display()
-                                    ));
-                                }
+                            if let Some(rm_path) = path_to_remove
+                                && std::fs::remove_file(&rm_path).is_ok()
+                            {
+                                self.refresh_file_lists();
+                                self.push_audit(format!(
+                                    "Removed local input file {}",
+                                    rm_path.display()
+                                ));
                             }
                         });
-                    paint_left_accent_stripe(cols[0].painter(), in_frame.response.rect, ACCENT_BLUE);
+                    paint_left_accent_stripe(
+                        cols[0].painter(),
+                        in_frame.response.rect,
+                        ACCENT_BLUE,
+                    );
 
                     // ---------------------------------------------------------
-                    // RIGHT COLUMN: OUT · Saved Results (Write-Only · Versioned)
+                    // RIGHT COLUMN: OUT · Saved Results
                     // ---------------------------------------------------------
                     let total_out_bytes: u64 = self.out_files.iter().map(|f| f.size).sum();
                     let out_title = if self.out_files.is_empty() {
@@ -1442,7 +2317,6 @@ impl eframe::App for CloudmakerApp {
 
                             ui.add_space(8.0);
 
-                            // Active incoming uploads
                             if !self.active_uploads.is_empty() {
                                 for up in self.active_uploads.values() {
                                     egui::Frame::new()
@@ -1468,13 +2342,12 @@ impl eframe::App for CloudmakerApp {
                                                     .size(12.0)
                                                     .color(ACCENT_GREEN),
                                             );
-                                            if let Some(tot) = up.total_bytes {
-                                                if tot > 0 {
-                                                    let frac = (up.bytes_received as f32
-                                                        / tot as f32)
-                                                        .clamp(0.0, 1.0);
-                                                    ui.add(egui::ProgressBar::new(frac));
-                                                }
+                                            if let Some(tot) = up.total_bytes
+                                                && tot > 0
+                                            {
+                                                let frac = (up.bytes_received as f32 / tot as f32)
+                                                    .clamp(0.0, 1.0);
+                                                ui.add(egui::ProgressBar::new(frac));
                                             }
                                         });
                                     ui.add_space(5.0);
@@ -1499,7 +2372,7 @@ impl eframe::App for CloudmakerApp {
                                             ui.add_space(4.0);
                                             ui.label(
                                                 RichText::new(
-                                                    "Files uploaded via cm.push() or cm.watch_dir() appear here",
+                                                    "Received files from cloud jobs or connected local computers appear here",
                                                 )
                                                 .monospace()
                                                 .size(11.5)
@@ -1527,7 +2400,552 @@ impl eframe::App for CloudmakerApp {
                     );
                 });
             });
+
+        self.render_update_dialog(ctx);
     }
+}
+
+impl CloudmakerApp {
+    fn render_update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.update_dialog_open {
+            return;
+        }
+
+        let mut keep_open = true;
+        let mut trigger_manual = false;
+        let mut skip_ver: Option<String> = None;
+        let mut close_now = false;
+
+        let window_title = if self.available_update.is_some() {
+            "Upgrade Available"
+        } else {
+            "Software Updates"
+        };
+
+        egui::Window::new(window_title)
+            .open(&mut keep_open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(430.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CARD)
+                    .corner_radius(CornerRadius::same(12))
+                    .stroke(Stroke::new(1.2, STROKE_SUBTLE))
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("Installed version: v{CURRENT_VERSION}"))
+                        .monospace()
+                        .size(12.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+
+                if self.checking_updates {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Checking GitHub Releases for updates...")
+                                .color(TEXT_PRIMARY),
+                        );
+                    });
+                } else if let Some(info) = &self.available_update {
+                    ui.label(
+                        RichText::new(format!("Cloudmaker v{} is available!", info.version))
+                            .size(15.5)
+                            .strong()
+                            .color(ACCENT_UPDATE_CYAN),
+                    );
+
+                    if !info.body.is_empty() {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(BG_PANEL)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&info.body).size(12.0).color(TEXT_PRIMARY),
+                                    );
+                                });
+                            });
+                    }
+
+                    if self.server_handle.is_some() || !self.active_uploads.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Note: Stop the server and let active transfers finish before running the new installer.",
+                            )
+                            .size(11.5)
+                            .color(ACCENT_AMBER),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if let (Some(asset_url), Some(asset_name)) =
+                            (&info.installer_asset_url, &info.installer_asset_name)
+                            && ui
+                                .add(pill_button(
+                                    &format!("⬇ Download {asset_name}"),
+                                    ACCENT_UPDATE_CYAN,
+                                    INK_DARK,
+                                ))
+                                .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(asset_url));
+                        }
+                        if ui
+                            .add(pill_button("Open Release Page", ACCENT_GREEN, INK_DARK))
+                            .clicked()
+                        {
+                            ctx.open_url(egui::OpenUrl::new_tab(&info.html_url));
+                        }
+                        if ui.button("Skip This Version").clicked() {
+                            skip_ver = Some(info.version.clone());
+                            close_now = true;
+                        }
+                        if ui.button("Remind Me Later").clicked() {
+                            close_now = true;
+                        }
+                    });
+                } else if let Some((msg, is_err)) = &self.last_update_status_msg {
+                    let color = if *is_err {
+                        ACCENT_CHECK_FAILED
+                    } else {
+                        ACCENT_GREEN
+                    };
+                    ui.label(RichText::new(msg).size(13.0).color(color));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let btn_label = if *is_err { "Retry" } else { "Check Again" };
+                        if ui
+                            .add(pill_button(btn_label, BG_PILL, TEXT_PRIMARY))
+                            .clicked()
+                        {
+                            trigger_manual = true;
+                        }
+                        if ui.button("Releases Page").clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(RELEASES_PAGE_URL));
+                        }
+                        if ui.button("Close").clicked() {
+                            close_now = true;
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(pill_button("Check Now", ACCENT_GREEN, INK_DARK))
+                            .clicked()
+                        {
+                            trigger_manual = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close_now = true;
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.config.check_updates_automatically,
+                        "Check for updates automatically",
+                    )
+                    .changed()
+                {
+                    self.config.save();
+                }
+            });
+
+        if let Some(ver) = skip_ver {
+            self.config.skipped_update_version = Some(ver);
+            self.config.save();
+            self.activity_update_alert = ActivityUpdateAlert::None;
+        }
+        if trigger_manual {
+            self.trigger_update_check(ctx, true);
+        }
+        if close_now || !keep_open {
+            self.update_dialog_open = false;
+        }
+    }
+
+    fn render_connect_locally_panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(11))
+            .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+            .inner_margin(egui::Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Local Network & Peer-to-Peer Transfer")
+                            .size(13.5)
+                            .strong()
+                            .color(ACCENT_GOLD),
+                    );
+                    ui.separator();
+                    ui.label(RichText::new("This Computer's Name:").color(TEXT_MUTED));
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.machine_name)
+                                .desired_width(160.0),
+                        )
+                        .changed()
+                    {
+                        self.config.save();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close ✕").clicked() {
+                            self.local_panel_open = false;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                let mut pending_connect: Option<(
+                    String,
+                    u16,
+                    Option<String>,
+                    Option<String>,
+                )> = None;
+                let mut cancel_outgoing = false;
+                let mut trigger_scan = false;
+                let mut pick_key_file = false;
+
+                ui.columns(2, |cols| {
+                    // ---------------------------------------------------------
+                    // Left Side: Host on Local Network
+                    // ---------------------------------------------------------
+                    egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .corner_radius(CornerRadius::same(9))
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(&mut cols[0], |ui| {
+                            ui.label(
+                                RichText::new("1. Host on Local Network")
+                                    .strong()
+                                    .color(ACCENT_GREEN),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "Make this computer visible to nearby Cloudmaker scans and prompt before allowing connections.",
+                                )
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(6.0);
+
+                            let hosting = self.local_host_handle.is_some();
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !hosting,
+                                        egui::Checkbox::new(
+                                            &mut self.config.local_allow_download,
+                                            "Allow Downloads (from IN/)",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.save();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !hosting,
+                                        egui::Checkbox::new(
+                                            &mut self.config.local_allow_upload,
+                                            "Allow Uploads (to OUT/)",
+                                        ),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.save();
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if hosting {
+                                    if ui
+                                        .add(pill_button(
+                                            "■ Stop Local Hosting",
+                                            ACCENT_RED,
+                                            Color32::WHITE,
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.stop_local_hosting();
+                                    }
+                                    if let Some(lan_ip) = detect_lan_ip() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Visible on LAN at {} : {}",
+                                                lan_ip, self.config.port
+                                            ))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(ACCENT_GREEN),
+                                        );
+                                    }
+                                } else if ui
+                                    .add(pill_button(
+                                        "▶ Host on Local Network",
+                                        ACCENT_GREEN,
+                                        INK_DARK,
+                                    ))
+                                    .clicked()
+                                {
+                                    self.start_local_hosting(ctx);
+                                }
+                            });
+
+                            if let Some(srv) = &self.server_handle {
+                                let approved = srv.approved_peer_names();
+                                if !approved.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Approved computers: {}",
+                                            approved.join(", ")
+                                        ))
+                                        .size(11.5)
+                                        .color(ACCENT_GOLD),
+                                    );
+                                }
+                            }
+                        });
+
+                    // ---------------------------------------------------------
+                    // Right Side: Scan & Connect to Nearby Machine
+                    // ---------------------------------------------------------
+                    egui::Frame::new()
+                        .fill(BG_PANEL)
+                        .corner_radius(CornerRadius::same(9))
+                        .stroke(Stroke::new(1.0, STROKE_SUBTLE))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(&mut cols[1], |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("2. Connect to Another Computer")
+                                        .strong()
+                                        .color(ACCENT_BLUE_BRIGHT),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Use cloudmaker.key...").clicked() {
+                                            pick_key_file = true;
+                                        }
+                                        let scan_label = if self.scanning {
+                                            "Scanning..."
+                                        } else {
+                                            "↻ Scan Network"
+                                        };
+                                        if ui
+                                            .add_enabled(!self.scanning, egui::Button::new(scan_label))
+                                            .clicked()
+                                        {
+                                            trigger_scan = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(6.0);
+
+                            if let Some(out_pair) = &self.outgoing_pair {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(26, 30, 44))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(egui::Margin::symmetric(10, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let txt = match &out_pair.verification_code {
+                                                Some(code) => format!(
+                                                    "⏳ Waiting for {} to click Allow (Code: {code})",
+                                                    out_pair.target_label
+                                                ),
+                                                None => format!(
+                                                    "⏳ Contacting {}...",
+                                                    out_pair.target_label
+                                                ),
+                                            };
+                                            ui.label(RichText::new(txt).color(ACCENT_GOLD));
+                                            if ui.small_button("Cancel").clicked() {
+                                                cancel_outgoing = true;
+                                            }
+                                        });
+                                    });
+                            } else if self.scan_results.is_empty() {
+                                ui.label(
+                                    RichText::new(if self.scanning {
+                                        "Scanning local network for Cloudmaker hosts..."
+                                    } else {
+                                        "No local hosts found yet. Make sure the other computer clicked 'Host on Local Network'."
+                                    })
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            } else {
+                                for srv in &self.scan_results {
+                                    egui::Frame::new()
+                                        .fill(BG_ROW)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(egui::Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let perms_tag =
+                                                    match (srv.allow_download, srv.allow_upload) {
+                                                        (true, true) => "Down + Up",
+                                                        (true, false) => "Download only",
+                                                        (false, true) => "Upload only",
+                                                        (false, false) => "Locked",
+                                                    };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} ({}:{}) · {}",
+                                                        srv.machine_name,
+                                                        srv.host,
+                                                        srv.port,
+                                                        perms_tag
+                                                    ))
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(pill_button(
+                                                                "Connect",
+                                                                ACCENT_BLUE,
+                                                                INK_DARK,
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            pending_connect = Some((
+                                                                srv.host.clone(),
+                                                                srv.pairing_port,
+                                                                Some(
+                                                                    srv.server_ca_cert_pem.clone(),
+                                                                ),
+                                                                Some(srv.machine_name.clone()),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            }
+
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new("Direct IP:Port:")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.manual_peer_addr)
+                                        .desired_width(145.0),
+                                );
+                                if ui.small_button("Request Connect").clicked() {
+                                    if let Some((h, main_p)) =
+                                        parse_host_and_port(&self.manual_peer_addr, 9443)
+                                    {
+                                        pending_connect =
+                                            Some((h, main_p.saturating_add(1), None, None));
+                                    } else {
+                                        self.set_banner(
+                                            "Enter a valid IP or host:port (e.g. 192.168.1.42:9443)",
+                                            true,
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                });
+
+                if trigger_scan {
+                    self.trigger_lan_scan(ctx);
+                }
+                if cancel_outgoing
+                    && let Some(old) = self.outgoing_pair.take()
+                {
+                    old.abort_handle.abort();
+                }
+                if pick_key_file
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_title("Select cloudmaker.key File")
+                        .add_filter("Cloudmaker Key", &["key", "json"])
+                        .pick_file()
+                {
+                    self.connect_with_key_file(ctx, &path);
+                }
+                if let Some((host, pair_port, ca_pem, name)) = pending_connect {
+                    self.begin_pair_and_connect(ctx, host, pair_port, ca_pem, name);
+                }
+            });
+    }
+}
+
+fn parse_host_and_port(input: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+
+    // Bracketed IPv6: `[fd00::1]:9443` or `[fd00::1]`
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ipv6_str, tail) = rest.split_once(']')?;
+        let ipv6 = ipv6_str.trim();
+        if ipv6.is_empty() || ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        return if tail.is_empty() {
+            Some((ipv6.to_string(), default_port))
+        } else if let Some(p_str) = tail.strip_prefix(':') {
+            let port = p_str.parse::<u16>().ok()?;
+            Some((ipv6.to_string(), port))
+        } else {
+            None
+        };
+    }
+
+    // Single colon: `host:port` (IPv4 or hostname)
+    if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if !h.contains(':') {
+            let host = h.trim();
+            if host.is_empty() {
+                return None;
+            }
+            let port = p_str.parse::<u16>().ok()?;
+            return Some((host.to_string(), port));
+        }
+        // Multiple colons without brackets: bare IPv6 literal (e.g. `fd00::1`)
+        return if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+            Some((trimmed.to_string(), default_port))
+        } else {
+            None
+        };
+    }
+
+    Some((trimmed.to_string(), default_port))
 }
 
 fn hero_card_frame() -> egui::Frame {
@@ -1553,7 +2971,13 @@ fn paint_left_accent_stripe(painter: &egui::Painter, rect: Rect, color: Color32)
     painter.rect_filled(stripe, CornerRadius::same(2), color);
 }
 
-fn draw_activity_bars(ui: &mut egui::Ui, bars: &[f32; 6], running: bool, uploading: bool) {
+fn draw_activity_bars(
+    ui: &mut egui::Ui,
+    bars: &[f32; 6],
+    running: bool,
+    uploading: bool,
+    alert: ActivityUpdateAlert,
+) {
     let desired = Vec2::new(ui.available_width().max(48.0), 17.0);
     let (rect, _resp) = ui.allocate_exact_size(desired, Sense::hover());
     let painter = ui.painter_at(rect);
@@ -1563,26 +2987,41 @@ fn draw_activity_bars(ui: &mut egui::Ui, bars: &[f32; 6], running: bool, uploadi
     let bar_w = ((rect.width() - gap * (n - 1.0)) / n).max(3.0);
 
     for (i, &level) in bars.iter().enumerate() {
-        let h = (rect.height() * level.clamp(0.15, 1.0)).max(3.0);
+        let effective_level = match alert {
+            ActivityUpdateAlert::None => level,
+            ActivityUpdateAlert::UpdateAvailable | ActivityUpdateAlert::CheckFailed => {
+                level.max(0.45)
+            }
+        };
+        let h = (rect.height() * effective_level.clamp(0.15, 1.0)).max(3.0);
         let x = rect.left() + i as f32 * (bar_w + gap);
         let bar_rect = Rect::from_min_max(
             Pos2::new(x, rect.bottom() - h),
             Pos2::new(x + bar_w, rect.bottom()),
         );
-        let color = if !running {
-            Color32::from_rgb(52, 56, 70)
-        } else if uploading && i == bars.len() - 1 {
-            ACCENT_AMBER
-        } else if level > 0.65 {
-            ACCENT_AMBER
-        } else {
-            ACCENT_GREEN
+        let color = match alert {
+            ActivityUpdateAlert::UpdateAvailable => ACCENT_UPDATE_CYAN,
+            ActivityUpdateAlert::CheckFailed => ACCENT_CHECK_FAILED,
+            ActivityUpdateAlert::None => {
+                if !running {
+                    Color32::from_rgb(52, 56, 70)
+                } else if (uploading && i == bars.len() - 1) || level > 0.65 {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_GREEN
+                }
+            }
         };
         painter.rect_filled(bar_rect, CornerRadius::same(2), color);
     }
 }
 
-fn render_in_file_row(ui: &mut egui::Ui, entry: &FileEntry, pulls: u32) -> Option<PathBuf> {
+fn render_in_file_row(
+    ui: &mut egui::Ui,
+    entry: &FileEntry,
+    pulls: u32,
+    sents: u32,
+) -> Option<PathBuf> {
     let mut remove_target = None;
     egui::Frame::new()
         .fill(BG_ROW)
@@ -1623,6 +3062,14 @@ fn render_in_file_row(ui: &mut egui::Ui, entry: &FileEntry, pulls: u32) -> Optio
                         .size(11.0)
                         .color(TEXT_MUTED),
                     );
+                    if sents > 0 {
+                        ui.label(
+                            RichText::new(format!("{sents}× sent"))
+                                .monospace()
+                                .size(11.0)
+                                .color(ACCENT_GREEN),
+                        );
+                    }
                     if pulls > 0 {
                         ui.label(
                             RichText::new(format!("{pulls}× pulled"))
@@ -1742,5 +3189,41 @@ fn format_mtime(mtime_ms: i64) -> String {
         dt.format("%Y-%m-%d %H:%M:%S").to_string()
     } else {
         "—".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_host_and_port;
+
+    #[test]
+    fn parses_ipv4_dns_and_ipv6_endpoints() {
+        assert_eq!(
+            parse_host_and_port("192.168.1.42:9443", 9443),
+            Some(("192.168.1.42".to_string(), 9443))
+        );
+        assert_eq!(
+            parse_host_and_port("100.84.12.9", 9443),
+            Some(("100.84.12.9".to_string(), 9443))
+        );
+        assert_eq!(
+            parse_host_and_port("office-pc.local:9500", 9443),
+            Some(("office-pc.local".to_string(), 9500))
+        );
+        assert_eq!(
+            parse_host_and_port("[fd00::1]:9500", 9443),
+            Some(("fd00::1".to_string(), 9500))
+        );
+        assert_eq!(
+            parse_host_and_port("[fd00::1]", 9443),
+            Some(("fd00::1".to_string(), 9443))
+        );
+        assert_eq!(
+            parse_host_and_port("fd00::1", 9443),
+            Some(("fd00::1".to_string(), 9443))
+        );
+        assert_eq!(parse_host_and_port("", 9443), None);
+        assert_eq!(parse_host_and_port("192.168.1.1:notaport", 9443), None);
+        assert_eq!(parse_host_and_port("[not-ipv6]:9443", 9443), None);
     }
 }

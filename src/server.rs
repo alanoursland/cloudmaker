@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -15,14 +15,38 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoConnBuilder;
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
-use crate::crypto::StoredIdentity;
+use crate::crypto::{StoredIdentity, cert_der_fingerprint, cert_pem_fingerprint};
+use crate::upnp::{bind_dual_stack_tcp_listener, normalize_peer_addr};
 use crate::vault::{FileEntry, MAX_LOG_CHUNK_BYTES, UploadReceipt, Vault};
+
+/// Per-peer access permissions enforced on authenticated mTLS 1.3 connections.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct PeerPermissions {
+    pub allow_download: bool,
+    pub allow_upload: bool,
+}
+
+impl Default for PeerPermissions {
+    fn default() -> Self {
+        Self {
+            allow_download: true,
+            allow_upload: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ApprovedLocalPeer {
+    pub name: String,
+    pub client_ca_pem: String,
+    pub leaf_fingerprint: String,
+    pub permissions: PeerPermissions,
+}
 
 /// Minimum delay enforced between accepting new incoming TCP connections to prevent connection spam.
 pub const MIN_ACCEPT_DELAY: Duration = Duration::from_millis(250);
@@ -117,6 +141,8 @@ pub enum ServerEvent {
 struct AppState {
     vault: Arc<Vault>,
     active_key_id: Arc<RwLock<String>>,
+    /// Maps authenticated client leaf certificate SHA-256 fingerprint -> granted permissions.
+    peer_grants: Arc<RwLock<HashMap<String, PeerPermissions>>>,
     events_tx: mpsc::UnboundedSender<ServerEvent>,
     repaint_cb: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -133,15 +159,42 @@ impl AppState {
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     acceptor: Arc<RwLock<TlsAcceptor>>,
+    active_identity: Arc<RwLock<StoredIdentity>>,
+    approved_peers: Arc<RwLock<Vec<ApprovedLocalPeer>>>,
+    peer_grants: Arc<RwLock<HashMap<String, PeerPermissions>>>,
     active_key_id: Arc<RwLock<String>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl ServerHandle {
     /// Hot-swaps the active mTLS identity (used by "Rotate Key" without restarting the socket).
+    /// Also revokes all previously approved temporary local peers.
     pub fn update_identity(&self, identity: &StoredIdentity) -> Result<()> {
+        let primary_fp = cert_pem_fingerprint(&identity.client_leaf_cert_pem)?;
         let tls_cfg = identity.build_rustls_server_config()?;
         let new_acceptor = TlsAcceptor::from(tls_cfg);
+        {
+            let mut id_guard = self
+                .active_identity
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *id_guard = identity.clone();
+        }
+        {
+            let mut peers_guard = self
+                .approved_peers
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            peers_guard.clear();
+        }
+        {
+            let mut grants_guard = self
+                .peer_grants
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            grants_guard.clear();
+            grants_guard.insert(primary_fp, PeerPermissions::default());
+        }
         {
             let mut guard = self
                 .acceptor
@@ -157,6 +210,90 @@ impl ServerHandle {
             *key_guard = identity.key_id.clone();
         }
         Ok(())
+    }
+
+    /// Refreshes the active server leaf certificate (e.g. when local NIC/WAN SANs change) while
+    /// preserving all approved local peer certificates and their permission grants.
+    pub fn refresh_server_certificate(&self, identity: &StoredIdentity) -> Result<()> {
+        let extra_cas: Vec<String> = self
+            .approved_peers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|p| p.client_ca_pem.clone())
+            .collect();
+        let tls_cfg = identity.build_rustls_server_config_with_extra_roots(&extra_cas)?;
+        {
+            let mut id_guard = self
+                .active_identity
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            *id_guard = identity.clone();
+        }
+        {
+            let mut guard = self.acceptor.write().unwrap_or_else(|p| p.into_inner());
+            *guard = TlsAcceptor::from(tls_cfg);
+        }
+        Ok(())
+    }
+
+    /// Approves an incoming local Cloudmaker peer certificate with specific download/upload permissions.
+    pub fn approve_local_peer(
+        &self,
+        peer_name: String,
+        client_ca_pem: String,
+        client_leaf_pem: &str,
+        permissions: PeerPermissions,
+    ) -> Result<()> {
+        let leaf_fp = cert_pem_fingerprint(client_leaf_pem)?;
+        let identity = self
+            .active_identity
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+
+        let extra_cas: Vec<String> = {
+            let mut peers = self
+                .approved_peers
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            peers.retain(|p| p.leaf_fingerprint != leaf_fp);
+            peers.push(ApprovedLocalPeer {
+                name: peer_name,
+                client_ca_pem,
+                leaf_fingerprint: leaf_fp.clone(),
+                permissions,
+            });
+            peers.iter().map(|p| p.client_ca_pem.clone()).collect()
+        };
+
+        let tls_cfg = identity.build_rustls_server_config_with_extra_roots(&extra_cas)?;
+        {
+            let mut grants = self.peer_grants.write().unwrap_or_else(|p| p.into_inner());
+            grants.insert(leaf_fp, permissions);
+        }
+        {
+            let mut guard = self.acceptor.write().unwrap_or_else(|p| p.into_inner());
+            *guard = TlsAcceptor::from(tls_cfg);
+        }
+        Ok(())
+    }
+
+    pub fn approved_peer_names(&self) -> Vec<String> {
+        self.approved_peers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|p| {
+                let tag = match (p.permissions.allow_download, p.permissions.allow_upload) {
+                    (true, true) => "down+up",
+                    (true, false) => "down",
+                    (false, true) => "up",
+                    (false, false) => "none",
+                };
+                format!("{} ({tag})", p.name)
+            })
+            .collect()
     }
 
     pub fn stop(&self) {
@@ -191,11 +328,17 @@ pub async fn start_mtls_server(
 ) -> Result<ServerHandle> {
     let tls_cfg = identity.build_rustls_server_config()?;
     let acceptor = Arc::new(RwLock::new(TlsAcceptor::from(tls_cfg)));
+    let active_identity = Arc::new(RwLock::new(identity.clone()));
+    let approved_peers = Arc::new(RwLock::new(Vec::new()));
+    let mut initial_grants = HashMap::new();
+    initial_grants.insert(
+        cert_pem_fingerprint(&identity.client_leaf_cert_pem)?,
+        PeerPermissions::default(),
+    );
+    let peer_grants = Arc::new(RwLock::new(initial_grants));
     let active_key_id = Arc::new(RwLock::new(identity.key_id.clone()));
 
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
+    let listener = bind_dual_stack_tcp_listener(bind_addr)?;
     let local_addr = listener.local_addr()?;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -203,6 +346,7 @@ pub async fn start_mtls_server(
     let app_state = AppState {
         vault,
         active_key_id: active_key_id.clone(),
+        peer_grants: peer_grants.clone(),
         events_tx,
         repaint_cb,
     };
@@ -238,13 +382,14 @@ pub async fn start_mtls_server(
                 }
                 accept_res = listener.accept() => {
                     last_accept_at = Some(Instant::now());
-                    let (tcp_stream, peer_addr) = match accept_res {
+                    let (tcp_stream, raw_peer_addr) = match accept_res {
                         Ok(pair) => pair,
                         Err(err) => {
                             app_state.emit(ServerEvent::Audit(format!("TCP accept error: {err}")));
                             continue;
                         }
                     };
+                    let peer_addr = normalize_peer_addr(raw_peer_addr);
 
                     // Drop excess simultaneous handshake floods immediately without spawning tasks
                     let Ok(permit) = handshake_sem.clone().try_acquire_owned() else {
@@ -311,7 +456,28 @@ pub async fn start_mtls_server(
                             }
                         };
 
-                        let router = build_router(conn_state, peer_addr);
+                        let Some(conn_perms) = tls_stream
+                            .get_ref()
+                            .1
+                            .peer_certificates()
+                            .and_then(|certs| certs.first())
+                            .map(|cert| cert_der_fingerprint(cert.as_ref()))
+                            .and_then(|fp| {
+                                conn_state
+                                    .peer_grants
+                                    .read()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .get(&fp)
+                                    .copied()
+                            })
+                        else {
+                            conn_state.emit(ServerEvent::Audit(format!(
+                                "Rejected ungranted client leaf certificate from {peer_addr}"
+                            )));
+                            return;
+                        };
+
+                        let router = build_router(conn_state, peer_addr, conn_perms);
                         let hyper_service = TowerToHyperService::new(router);
                         let io = TokioIo::new(tls_stream);
 
@@ -331,12 +497,15 @@ pub async fn start_mtls_server(
     Ok(ServerHandle {
         local_addr,
         acceptor,
+        active_identity,
+        approved_peers,
+        peer_grants,
         active_key_id,
         shutdown_tx,
     })
 }
 
-fn build_router(state: AppState, peer_addr: SocketAddr) -> Router {
+fn build_router(state: AppState, peer_addr: SocketAddr, perms: PeerPermissions) -> Router {
     Router::new()
         .route(
             "/api/v1/health",
@@ -344,11 +513,28 @@ fn build_router(state: AppState, peer_addr: SocketAddr) -> Router {
                 handle_health(st, peer_addr, headers).await
             }),
         )
-        .route("/api/v1/in", get(handle_list_in))
+        .route(
+            "/api/v1/in",
+            get(move |State(st): State<AppState>| async move {
+                if !perms.allow_download {
+                    return json_error(
+                        StatusCode::FORBIDDEN,
+                        "Downloads from IN/ are not allowed for this connection",
+                    );
+                }
+                handle_list_in(State(st)).await
+            }),
+        )
         .route(
             "/api/v1/in/{*path}",
             get(
                 move |State(st): State<AppState>, AxumPath(path): AxumPath<String>| async move {
+                    if !perms.allow_download {
+                        return json_error(
+                            StatusCode::FORBIDDEN,
+                            "Downloads from IN/ are not allowed for this connection",
+                        );
+                    }
                     handle_download_in(st, peer_addr, path).await
                 },
             ),
@@ -360,6 +546,12 @@ fn build_router(state: AppState, peer_addr: SocketAddr) -> Router {
                       AxumPath(path): AxumPath<String>,
                       headers: HeaderMap,
                       body: Body| async move {
+                    if !perms.allow_upload {
+                        return json_error(
+                            StatusCode::FORBIDDEN,
+                            "Uploads to OUT/ are not allowed for this connection",
+                        );
+                    }
                     handle_upload_out(st, peer_addr, path, headers, body).await
                 },
             ),
@@ -371,6 +563,12 @@ fn build_router(state: AppState, peer_addr: SocketAddr) -> Router {
                       AxumPath(stream): AxumPath<String>,
                       headers: HeaderMap,
                       body: axum::body::Bytes| async move {
+                    if !perms.allow_upload {
+                        return json_error(
+                            StatusCode::FORBIDDEN,
+                            "Log uploads are not allowed for this connection",
+                        );
+                    }
                     handle_append_log(st, peer_addr, stream, headers, body).await
                 },
             )
@@ -450,10 +648,10 @@ async fn handle_download_in(state: AppState, peer: SocketAddr, rel_path: String)
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    if let Some(size) = len {
-        if let Ok(hv) = HeaderValue::from_str(&size.to_string()) {
-            resp.headers_mut().insert(header::CONTENT_LENGTH, hv);
-        }
+    if let Some(size) = len
+        && let Ok(hv) = HeaderValue::from_str(&size.to_string())
+    {
+        resp.headers_mut().insert(header::CONTENT_LENGTH, hv);
     }
     if let Ok(hv) = HeaderValue::from_str(&mtime_ms.to_string()) {
         resp.headers_mut().insert("x-source-mtime", hv);

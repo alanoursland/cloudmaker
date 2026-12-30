@@ -57,6 +57,17 @@ pip install cloumalib
 
 ---
 
+## Local Network Transfers (Computer-to-Computer)
+
+Two computers running **Cloudmaker** on the same Wi-Fi, Ethernet LAN, or Tailscale mesh can also transfer files directly GUI-to-GUI without Python or network shares:
+
+1. **Computer 1 (Host)**: Click **⇄ Connect Locally**, enter a display name (e.g. `Office-PC`), choose **Allow Downloads** and/or **Allow Uploads**, and click **▶ Host on Local Network**.
+2. **Computer 2 (Client)**: Click **⇄ Connect Locally** → **↻ Scan Network** (or enter a direct `IP:Port` / load a `cloudmaker.key`), and click **Connect** next to Computer 1.
+3. **Approve**: Computer 1 shows an **Allow / Deny** banner with a matching 6-digit verification code and per-connection **Allow Downloads / Allow Uploads** checkboxes.
+4. **Crosswired `IN` ↔ `OUT`**: Once approved, the two vaults crosswire over Mutual-TLS 1.3 — files Computer 1 drops into its `IN/` download automatically into Computer 2's `OUT/`, and files Computer 2 drops into its `IN/` upload automatically into Computer 1's `OUT/` (preserving timestamps and `.v2`/`.v3` auto-versioning on both ends).
+
+---
+
 ## Why Cloudmaker Exists
 
 Running GPU workloads on ephemeral cloud machines creates a painful security-versus-reliability tradeoff:

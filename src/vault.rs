@@ -184,11 +184,11 @@ impl Vault {
             bail!("source path does not exist: {}", source.display());
         }
         let canonical_in = fs::canonicalize(&self.in_dir)?;
-        if let Ok(canon_src) = fs::canonicalize(source) {
-            if canon_src.starts_with(&canonical_in) {
-                // Already inside `in/`, nothing to copy
-                return Ok(vec![canon_src]);
-            }
+        if let Ok(canon_src) = fs::canonicalize(source)
+            && canon_src.starts_with(&canonical_in)
+        {
+            // Already inside `in/`, nothing to copy
+            return Ok(vec![canon_src]);
         }
 
         let file_name = source
@@ -262,14 +262,15 @@ impl Vault {
             drop(file);
 
             let sha_hex = hex::encode(hasher.finalize());
-            if let Some(expected) = expected_sha256 {
-                if !expected.trim().is_empty() && !expected.trim().eq_ignore_ascii_case(&sha_hex) {
-                    bail!(
-                        "SHA-256 mismatch: expected {}, got {}",
-                        expected.trim(),
-                        sha_hex
-                    );
-                }
+            if let Some(expected) = expected_sha256
+                && !expected.trim().is_empty()
+                && !expected.trim().eq_ignore_ascii_case(&sha_hex)
+            {
+                bail!(
+                    "SHA-256 mismatch: expected {}, got {}",
+                    expected.trim(),
+                    sha_hex
+                );
             }
             Ok((total, sha_hex))
         }
@@ -487,10 +488,10 @@ pub fn split_stem_and_ext(file_name: &str) -> (&str, &str) {
         }
     }
 
-    if let Some(dot_idx) = file_name.rfind('.') {
-        if dot_idx > 0 {
-            return (&file_name[..dot_idx], &file_name[dot_idx..]);
-        }
+    if let Some(dot_idx) = file_name.rfind('.')
+        && dot_idx > 0
+    {
+        return (&file_name[..dot_idx], &file_name[dot_idx..]);
     }
     (file_name, "")
 }
@@ -582,12 +583,12 @@ fn parse_version_from_filename(file_name: &str) -> u32 {
     let (stem, _ext) = split_stem_and_ext(file_name);
     if let Some(idx) = stem.rfind(".v") {
         let digits = &stem[idx + 2..];
-        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(v) = digits.parse::<u32>() {
-                if v >= 2 {
-                    return v;
-                }
-            }
+        if !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && let Ok(v) = digits.parse::<u32>()
+            && v >= 2
+        {
+            return v;
         }
     }
     1
@@ -675,10 +676,10 @@ fn copy_path_recursive(src: &Path, dst: &Path, copied: &mut Vec<PathBuf>) -> Res
         }
         fs::copy(src, dst)?;
         // Preserve modification time when staging into `in/`
-        if let Ok(mtime) = meta.modified() {
-            if let Ok(f) = OpenOptions::new().write(true).open(dst) {
-                let _ = f.set_modified(mtime);
-            }
+        if let Ok(mtime) = meta.modified()
+            && let Ok(f) = OpenOptions::new().write(true).open(dst)
+        {
+            let _ = f.set_modified(mtime);
         }
         copied.push(dst.to_path_buf());
     }

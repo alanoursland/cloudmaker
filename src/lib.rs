@@ -1,6 +1,9 @@
+pub mod client_mode;
 pub mod crypto;
+pub mod local_net;
 pub mod server;
 pub mod ui;
+pub mod updater;
 pub mod upnp;
 pub mod vault;
 pub mod win_drag;

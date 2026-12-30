@@ -39,10 +39,11 @@ fn main() {
                 ])
                 .status();
 
-            if let Ok(st) = status {
-                if st.success() && res_file.exists() {
-                    println!("cargo:rustc-link-arg-bins={}", res_file.display());
-                }
+            if let Ok(st) = status
+                && st.success()
+                && res_file.exists()
+            {
+                println!("cargo:rustc-link-arg-bins={}", res_file.display());
             }
         }
     }

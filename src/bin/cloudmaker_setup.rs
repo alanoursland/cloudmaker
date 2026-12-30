@@ -214,24 +214,24 @@ mod win_setup {
 
         // Copy running setup executable as `uninstall.exe`
         let uninstaller_exe = install_dir.join("uninstall.exe");
-        if let Ok(self_exe) = std::env::current_exe() {
-            if self_exe != uninstaller_exe {
-                let _ = fs::copy(&self_exe, &uninstaller_exe);
-            }
+        if let Ok(self_exe) = std::env::current_exe()
+            && self_exe != uninstaller_exe
+        {
+            let _ = fs::copy(&self_exe, &uninstaller_exe);
         }
 
-        if create_start_menu {
-            if let Some(sm_lnk) = start_menu_shortcut_path() {
-                if let Some(parent) = sm_lnk.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                create_windows_shortcut(
-                    &sm_lnk,
-                    &target_exe,
-                    install_dir,
-                    "Cloudmaker — Secure Cloud Compute Vault",
-                )?;
+        if create_start_menu
+            && let Some(sm_lnk) = start_menu_shortcut_path()
+        {
+            if let Some(parent) = sm_lnk.parent() {
+                let _ = fs::create_dir_all(parent);
             }
+            create_windows_shortcut(
+                &sm_lnk,
+                &target_exe,
+                install_dir,
+                "Cloudmaker — Secure Cloud Compute Vault",
+            )?;
         }
 
         if create_desktop {
@@ -484,13 +484,12 @@ mod win_setup {
                                     egui::TextEdit::singleline(&mut self.install_dir_text)
                                         .desired_width(390.0),
                                 );
-                                if ui.button("Browse...").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new()
+                                if ui.button("Browse...").clicked()
+                                    && let Some(dir) = rfd::FileDialog::new()
                                         .set_title("Select Cloudmaker Install Folder")
                                         .pick_folder()
-                                    {
-                                        self.install_dir_text = dir.to_string_lossy().into_owned();
-                                    }
+                                {
+                                    self.install_dir_text = dir.to_string_lossy().into_owned();
                                 }
                             });
 
