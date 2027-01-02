@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 330" fill="none">
+  <defs>
+    <linearGradient id="paper" x2=".4" y2="1">
+      <stop stop-color="white"/>
+      <stop offset="1" stop-color="#edf7ff"/>
+    </linearGradient>
+    <linearGradient id="shade" x2=".8" y2="1">
+      <stop stop-color="#c5e2ff"/>
+      <stop offset="1" stop-color="#83b4e7"/>
+    </linearGradient>
+    <g id="plane">
+      <path fill="url(#paper)" d="M0 18 95 0 29 38Z"/>
+      <path fill="#568ec8" d="M29 38 95 0 36 62Z"/>
+      <path fill="url(#shade)" d="M36 62 40 41 95 0Z"/>
+      <path fill="url(#paper)" d="M40 41 95 0 69 74Z"/>
+      <path stroke="white" stroke-width="1.4" d="M41 41 92 2M5 18 92 1"/>
+    </g>
+  </defs>
+  <g stroke="#3472a5" stroke-width="1.75" stroke-linecap="round" stroke-dasharray="5 8" opacity=".65">
+    <path d="M-8 190C74 296 178 234 126 201C80 171 65 278 162 249C190 240 208 223 226 200"/>
+    <path d="M1445 124C1369 54 1298 109 1328 135C1356 158 1395 64 1286 93C1262 99 1240 118 1228 130"/>
+  </g>
+  <use href="#plane" transform="translate(193 147) rotate(-16 48 35)"/>
+  <use href="#plane" transform="translate(1251 163) rotate(165) scale(.63)"/>
+</svg>

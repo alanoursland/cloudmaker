@@ -1,0 +1,4 @@
+run,accuracy
+model-a,0.87
+model-b,0.94
+model-c,0.91

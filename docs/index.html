@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cloudmaker | File transfers for Google Colab</title>
+  <meta name="description" content="Send selected files to Google Colab and save results, logs and checkpoints on your computer without mounting Google Drive. Free, open source, with a hands-on tutorial.">
+  <link rel="canonical" href="https://oursland.net/cloudmaker/">
+  <meta property="og:title" content="Cloudmaker · File transfers for Google Colab">
+  <meta property="og:description" content="Give a notebook read-only access to inputs and a place to save results on your computer. Try it with a sample notebook.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://oursland.net/cloudmaker/">
+  <meta property="og:image" content="https://oursland.net/cloudmaker/preview.png">
+  <meta property="og:image:alt" content="Cloudmaker with read-only inputs and write-only results for Google Colab">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#c1e5fd">
+  <link rel="icon" href="icon.png">
+  <link rel="preload" as="font" type="font/woff2" href="dm-sans.woff2" crossorigin>
+  <link rel="preload" as="image" href="sky.webp">
+  <link rel="stylesheet" href="site.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="download-icon" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .77a11.47 11.47 0 0 0-3.62 22.35c.57.11.78-.24.78-.55l-.01-2.14c-3.19.69-3.86-1.35-3.86-1.35-.52-1.33-1.27-1.68-1.27-1.68-1.04-.71.08-.7.08-.7 1.15.08 1.76 1.18 1.76 1.18 1.02 1.75 2.68 1.24 3.34.95.1-.74.4-1.24.73-1.53-2.55-.29-5.23-1.27-5.23-5.67 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.12-3.04 0 0 .96-.31 3.16 1.17A11 11 0 0 1 12 6.3c.98 0 1.96.13 2.87.38 2.19-1.48 3.15-1.17 3.15-1.17.63 1.58.24 2.75.12 3.04.74.8 1.18 1.83 1.18 3.08 0 4.41-2.68 5.38-5.24 5.67.41.36.78 1.06.78 2.13l-.01 3.14c0 .31.2.66.79.55A11.47 11.47 0 0 0 12 .77Z"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="2.5"/><path d="M7.5 10V7a4.5 4.5 0 0 1 9 0v3M12 15v2"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 19V5a1.5 1.5 0 0 1 1.5-1.5H9l3 3h7.5A1.5 1.5 0 0 1 21 8v11a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 19Z"/><path d="M3 9h18"/></symbol>
+    <symbol id="table-file" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M3 14.5h18M10 9v11"/></symbol>
+    <symbol id="code" viewBox="0 0 24 24"><path d="m6.5 7-5 5 5 5m11-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9zM13 2v7h7M8 13h8m-8 4h5"/></symbol>
+    <symbol id="box" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m5 12 5 5 9-10"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M4 16V5a2 2 0 0 1 2-2h10"/></symbol>
+    <symbol id="history" viewBox="0 0 24 24"><path d="M3 5v5h5m-5 0a9 9 0 1 1 .9 6M12 7v5l3 2"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path fill="currentColor" d="M6 4v16l13-8z"/></symbol>
+    <symbol id="prompt" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m8 0h8"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 2h10.2v9.2H1zm11.8 0H23v9.2H12.8zM1 12.8h10.2V22H1zm11.8 0H23V22H12.8z"/></symbol>
+    <symbol id="mac" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M17.1.8c.1 1.4-.5 2.8-1.4 3.8-.9 1-2.2 1.8-3.6 1.7-.2-1.4.5-2.8 1.4-3.8.8-.9 2.3-1.7 3.6-1.7ZM20.7 8a5.3 5.3 0 0 0-2.6 4.6c0 3.6 3.2 4.8 3.3 4.8-.5 1.6-1.4 3-2.3 4.2-1 1.2-1.9 2.4-3.5 2.4-1.5 0-2-.9-3.8-.9-1.7 0-2.3.9-3.8.9s-2.5-1.3-3.5-2.6C2.6 18.6.9 13.6 2.9 10c1-1.9 2.9-3.1 5-3.1 1.5 0 2.9 1 4 1 .9 0 2.7-1.2 4.5-1.1 1.8 0 3.1.4 4.3 1.2Z" transform="translate(1 -0.6) scale(.96)"/></symbol>
+  </svg>
+  <a class="skip" href="#tutorial">Skip to tutorial</a>
+  <main>
+    <div class="sky" id="top">
+      <header class="wrap">
+        <a class="brand" href="#top"><img src="icon.png" alt="" width="38" height="38">Cloudmaker</a>
+        <nav aria-label="Main">
+          <a href="#how">How it works</a>
+          <a href="#tutorial">Tutorial</a>
+          <a href="#faq">FAQ</a>
+          <a class="github" href="https://github.com/alanoursland/cloudmaker"><svg aria-hidden="true" class="icon"><use href="#github"/></svg>GitHub<svg aria-hidden="true" class="icon"><use href="#external"/></svg></a>
+        </nav>
+      </header>
+      <div class="intro">
+        <h1>Move files in and out of <span>Google Colab</span></h1>
+        <p>Cloudmaker lets your notebook read selected files and save results on your computer without mounting Google Drive.</p>
+        <div class="actions">
+          <a class="button primary" href="#download"><svg aria-hidden="true" class="icon"><use href="#download-icon"/></svg>Download Cloudmaker</a>
+          <a class="button secondary" href="#tutorial">View tutorial<svg aria-hidden="true" class="icon"><use href="#arrow"/></svg></a>
+        </div>
+        <div class="availability">Free and open source <span>·</span> Windows, macOS &amp; Linux</div>
+      </div>
+      <figure class="window" aria-label="Interactive illustration of the Cloudmaker desktop app">
+        <div class="titlebar">
+          <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
+          <strong>Cloudmaker</strong>
+          <span class="secure"><svg aria-hidden="true" class="icon"><use href="#lock"/></svg>TLS 1.3</span>
+        </div>
+        <div class="connection">
+          <span class="connected"><i></i>Connected to <b>Google Colab</b></span>
+          <button type="button" class="demo-play" hidden><svg aria-hidden="true" class="icon"><use href="#play"/></svg><span>Play demo</span></button>
+        </div>
+        <div class="vault">
+          <div class="panel inputs">
+            <div class="panel-head"><svg aria-hidden="true" class="icon"><use href="#folder"/></svg><b>IN</b><span>Input files</span><small>Read-only</small></div>
+            <ul>
+              <li id="demo-source"><svg aria-hidden="true" class="icon"><use href="#table-file"/></svg>scores.csv<small>52 B</small></li>
+              <li><svg aria-hidden="true" class="icon"><use href="#code"/></svg>train.py<small>4.2 KB</small></li>
+              <li><svg aria-hidden="true" class="icon"><use href="#file"/></svg>config.yaml<small>1.6 KB</small></li>
+            </ul>
+          </div>
+          <div class="panel outputs">
+            <div class="panel-head"><svg aria-hidden="true" class="icon"><use href="#folder"/></svg><b>OUT</b><span>Saved results</span><small>Write-only</small></div>
+            <ul>
+              <li><svg aria-hidden="true" class="icon"><use href="#box"/></svg>checkpoint.pt<small>284 MB</small></li>
+              <li id="demo-log"><svg aria-hidden="true" class="icon"><use href="#file"/></svg>logs/train.log<small>32 KB</small></li>
+              <li id="demo-result"><svg aria-hidden="true" class="icon"><use href="#code"/></svg><span>best.json</span><small>38 B</small></li>
+            </ul>
+          </div>
+        </div>
+        <figcaption>
+          <svg aria-hidden="true" class="icon"><use href="#prompt"/></svg>
+          <span role="status" id="demo-status">Saved best.json to OUT</span>
+          <span class="activity" aria-hidden="true"></span>
+        </figcaption>
+      </figure>
+    </div>
+
+    <section id="how" class="wrap benefits" aria-label="How Cloudmaker works">
+      <div>
+        <svg aria-hidden="true" class="icon"><use href="#folder"/></svg>
+        <h2>Read-only inputs</h2>
+        <p>Drag a dataset or script into <strong>IN</strong>. The notebook can download anything in that folder. Your originals stay on your computer.</p>
+      </div>
+      <div>
+        <svg aria-hidden="true" class="icon"><use href="#lock"/></svg>
+        <h2>Write-only results</h2>
+        <p>Save checkpoints and logs to <strong>OUT</strong> as your job runs. The notebook can&rsquo;t read or delete the files you&rsquo;ve saved there.</p>
+      </div>
+      <div>
+        <svg aria-hidden="true" class="icon"><use href="#history"/></svg>
+        <h2>Automatic versions</h2>
+        <p>Save <code>model.pt</code> twice and Cloudmaker names the second file <code>model.v2.pt</code>. Both versions are there when you get back.</p>
+      </div>
+    </section>
+
+    <section class="tutorial" id="tutorial" aria-labelledby="tutorial-heading">
+      <div class="wrap guide">
+        <div class="guide-intro">
+          <div class="eyebrow">Colab tutorial</div>
+          <h2 id="tutorial-heading">Your first file transfer</h2>
+          <p>Send a CSV with three model scores to Colab. Use Python to pick the best run and save it back on your computer.</p>
+          <a class="button primary" href="cloudmaker.ipynb" download><svg aria-hidden="true" class="icon"><use href="#download-icon"/></svg>Download notebook</a>
+          <nav aria-label="Tutorial steps">
+            <a href="#setup">1. Start Cloudmaker</a>
+            <a href="#stage">2. Add the sample file</a>
+            <a href="#connect">3. Connect Colab</a>
+            <a href="#save">4. Save the result</a>
+            <a href="#finish">5. Close the connection</a>
+          </nav>
+        </div>
+        <div class="steps">
+          <section id="setup">
+            <h3>Start Cloudmaker on your computer</h3>
+            <p><a href="#download">Install the desktop app</a> and open <strong>Settings</strong>. A hosted Colab notebook needs to reach this computer over the internet. Keep the computer awake while the notebook runs.</p>
+            <p>On a home network you manage, select <strong>UPnP Auto-Forward</strong> if your router supports it. Click <strong>Start Server</strong> to ask the router to forward a port to Cloudmaker. Open <strong>Logs → Connection Log</strong> and look for <code>UPnP mapped WAN</code>. If the mapping fails, try the manual setup below.</p>
+            <details>
+              <summary>Manual setup and network requirements</summary>
+              <p>With the server stopped, enter your public IP address or hostname under <strong>External IP / Host</strong>. Forward the same TCP port (default <code>9443</code>) on your router to this computer. Allow incoming connections to Cloudmaker on that port and start the server.</p>
+              <p>A private address such as <code>192.168.x.x</code> only works on a network that can reach it. If your ISP uses carrier-grade NAT, port forwarding alone may fail. You’ll need a network path available to both machines, such as a private network that the runtime has joined.</p>
+              <p>If you can’t make the computer reachable, the hosted Colab workflow won’t connect. A server can show as running even when automatic port forwarding failed.</p>
+            </details>
+          </section>
+          <section id="stage">
+            <h3>Add the sample file to IN</h3>
+            <p>Download the sample and drag it into <strong>IN</strong> in Cloudmaker. Keep the name <code>scores.csv</code>. Check the other files in IN, since anyone with the connection key can read them while the server is running.</p>
+            <a class="sample" href="scores.csv" download>
+              <svg aria-hidden="true" class="icon"><use href="#table-file"/></svg>
+              <span><strong>scores.csv</strong><small>3 model runs · 2 columns</small></span>
+              <svg aria-hidden="true" class="icon"><use href="#download-icon"/></svg>
+            </a>
+          </section>
+          <section id="connect">
+            <h3>Connect your Colab notebook</h3>
+            <p><a href="https://colab.research.google.com/github/alanoursland/cloudmaker/blob/main/docs/cloudmaker.ipynb" target="_blank" rel="noopener">Open the example in Colab<svg aria-hidden="true" class="icon inline"><use href="#external"/></svg></a>. If you downloaded <a href="cloudmaker.ipynb" download>cloudmaker.ipynb</a>, use <strong>File → Upload notebook</strong> in <a href="https://colab.research.google.com/">Colab</a>. You can also copy the two cells below into a blank notebook.</p>
+            <p>Click <strong>Connect</strong> in Colab. In Cloudmaker, select <strong>Export Files…</strong> and choose a private folder outside IN. Upload both <code>cloudmaker.key</code> and <code>cloumalib.py</code> to the runtime’s <strong>Files</strong> sidebar under <code>/content</code>.</p>
+            <p>Only use the key in a runtime you trust. Keep it out of shared notebooks, repositories and cell output.</p>
+            <div class="snippet">
+              <div>Cell 1 <span>Connect and pull</span></div>
+              <pre tabindex="0"><code><span class="keyword">import</span> cloumalib
+
+cm = cloumalib.connect(<span class="string">"/content/cloudmaker.key"</span>)
+scores = cm.pull(<span class="string">"scores.csv"</span>, <span class="string">"/content/scores.csv"</span>)
+<b>print</b>(scores.read_text())</code></pre>
+            </div>
+            <p>Run the cell. You should see a <code>run,accuracy</code> header followed by three rows. The CSV is now in the runtime. If you get a timeout, <a href="#timeout">check the connection</a>.</p>
+          </section>
+          <section id="save">
+            <h3>Save the best run to OUT</h3>
+            <p>Run this cell to find the highest accuracy and send the winning row to your computer.</p>
+            <div class="snippet">
+              <div>Cell 2 <span>Choose a run and push</span></div>
+              <pre tabindex="0"><code><span class="keyword">import</span> csv, json
+<span class="keyword">from</span> pathlib <span class="keyword">import</span> Path
+
+<span class="keyword">with</span> scores.open(newline=<span class="string">""</span>) <span class="keyword">as</span> f:
+    rows = csv.DictReader(f)
+    best = <b>max</b>(rows, key=<span class="keyword">lambda</span> r: <b>float</b>(r[<span class="string">"accuracy"</span>]))
+
+result = Path(<span class="string">"best.json"</span>)
+result.write_text(json.dumps(best))
+receipt = cm.push(result)
+<b>print</b>(receipt[<span class="string">"stored_path"</span>])</code></pre>
+            </div>
+            <p>Open <strong>OUT</strong> in Cloudmaker. Inside <code>best.json</code> you’ll find <strong>model-b</strong> with an accuracy of <strong>0.94</strong>. Run the cell again and look for <code>best.v2.json</code> alongside it.</p>
+            <details>
+              <summary>Using Cloudmaker during training</summary>
+              <p>After connecting, use <code>cm.push()</code> after each completed checkpoint. <code>cm.log()</code> sends a line to the desktop log and saves it in OUT. Replace the example path with a file your training code has written.</p>
+              <div class="snippet">
+                <div>Python <span>After a checkpoint</span></div>
+                <pre tabindex="0"><code>saved = cm.push(<span class="string">"/content/checkpoint.pt"</span>)
+cm.log(saved[<span class="string">"stored_path"</span>], stream=<span class="string">"train"</span>)</code></pre>
+              </div>
+              <p>For a whole directory, see <a href="https://pypi.org/project/cloumalib/">the Python client guide</a> for <code>cm.watch_dir()</code> and live log streaming.</p>
+            </details>
+          </section>
+          <section id="finish">
+            <h3>Close the connection</h3>
+            <p>Once the files are in OUT, click <strong>Stop Server</strong>. Choose <strong>Rotate Key</strong> to revoke the old key before the next session. Export a fresh bundle next time. Remove any manual port forwarding you no longer need.</p>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq" class="wrap faq">
+      <h2>Frequently asked questions</h2>
+      <details>
+        <summary>Can my notebook access Google Drive?</summary>
+        <p>Cloudmaker connects to two folders on your computer and doesn’t request Google Drive permissions. If you already mounted Drive or granted other access in the notebook, those permissions still apply. For the tutorial, start with a fresh runtime and leave Drive unmounted.</p>
+      </details>
+      <details>
+        <summary>What can someone do with the key?</summary>
+        <p>Cloudmaker uses mutual TLS 1.3 to authenticate both ends of the connection. Anyone with the key and network access to the running server can read all of IN and send files and logs to OUT. They can’t use the Cloudmaker API to read saved results or delete files. Rotate the key immediately if you share it by accident.</p>
+      </details>
+      <details id="timeout">
+        <summary>Why does the connection time out?</summary>
+        <p>Check that the desktop is awake and the server is running. Verify the <a href="#setup">network settings</a> and port mapping. If the address or port changed, or you rotated the key, export the files again. After a runtime reset, upload them again and rerun the connection cell.</p>
+      </details>
+      <details>
+        <summary>What happens if Colab disconnects?</summary>
+        <p>Completed transfers stay on your computer. A file still in the runtime or partway through an upload can be lost when Colab resets. Send checkpoints as you go and wait for the upload receipt.</p>
+      </details>
+      <details>
+        <summary>Where are my files stored?</summary>
+        <p>The desktop app normally creates <code>CloudmakerVault</code> in your home folder. Use <strong>Open Folder</strong> in either pane to find the files. The default OUT quota is 50 GB. You can adjust it under <strong>Settings</strong>.</p>
+      </details>
+      <details>
+        <summary>Can I use a different Python environment?</summary>
+        <p>Yes. On a reachable VM or another Python 3.9+ environment, install <a href="https://pypi.org/project/cloumalib/">cloumalib</a> with <code>pip install cloumalib</code> or use the exported Python file. Set the key and data paths to match that machine. The <a href="https://github.com/alanoursland/cloudmaker#cli-reference-cloumalib-or-python-cloumalibpy">command-line client</a> also supports scripted transfers.</p>
+      </details>
+    </section>
+
+    <section id="download" class="downloads">
+      <div class="wrap">
+        <h2>Download Cloudmaker</h2>
+        <p>Install the app on the computer where you want to keep your results.</p>
+        <div class="platforms">
+          <a href="https://github.com/alanoursland/cloudmaker/releases/download/v0.2.0/Cloudmaker-Setup-0.2.0-x64.exe">
+            <svg aria-hidden="true" class="icon"><use href="#windows"/></svg><span>Windows<small>x64 installer · .exe</small></span><svg aria-hidden="true" class="icon"><use href="#download-icon"/></svg>
+          </a>
+          <a href="https://github.com/alanoursland/cloudmaker/releases/download/v0.2.0/Cloudmaker-0.2.0-macos.dmg">
+            <svg aria-hidden="true" class="icon"><use href="#mac"/></svg><span>macOS<small>Disk image · .dmg</small></span><svg aria-hidden="true" class="icon"><use href="#download-icon"/></svg>
+          </a>
+          <a href="https://github.com/alanoursland/cloudmaker/releases/download/v0.2.0/cloudmaker_0.2.0_amd64.deb">
+            <svg aria-hidden="true" class="icon"><use href="#prompt"/></svg><span>Linux<small>amd64 installer · .deb</small></span><svg aria-hidden="true" class="icon"><use href="#download-icon"/></svg>
+          </a>
+        </div>
+        <div class="release-links">
+          <a href="https://github.com/alanoursland/cloudmaker/releases/tag/v0.2.0">Release v0.2.0</a>
+          <a href="https://github.com/alanoursland/cloudmaker/releases/download/v0.2.0/cloudmaker-0.2.0-linux-amd64.tar.gz">Linux .tar.gz</a>
+          <a href="https://github.com/alanoursland/cloudmaker/releases">All releases</a>
+          <a href="https://github.com/alanoursland/cloudmaker#installation">Build from source</a>
+        </div>
+        <a class="text-link" href="#tutorial">Start the tutorial <svg aria-hidden="true" class="icon"><use href="#arrow"/></svg></a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="icon.png" width="28" height="28" alt="">Cloudmaker</a>
+    <a href="https://oursland.net/">Alan Oursland</a>
+    <a href="https://github.com/alanoursland/cloudmaker/blob/main/LICENSE">MIT license</a>
+    <a href="https://pypi.org/project/cloumalib/">PyPI</a>
+    <a href="https://github.com/alanoursland/cloudmaker">GitHub</a>
+  </footer>
+</body>
+</html>
